@@ -35,11 +35,13 @@ built the groundwork are credited in [Credits](#credits).
 - **Full camera identity emulation** — Protect ≥ 3.x recognizes the
   proxy as a real camera model (sysid/platform/firmware), which is
   what unlocks the H.265 "enhanced encoding" capability gate.
-- **Typed smart detections without an AI Port** — Person / Vehicle /
-  Animal events sourced from the camera's own on-board AI over
-  Reolink's Baichuan push channel (port 9000), with per-object crops
-  and full-frame thumbnails, correct under Protect 7.3's strict `ds`
-  event schema.
+- **Typed smart detections & parallel motion events without an AI Port** —
+  Person / Vehicle / Animal (`EventSmartDetect`) and general motion
+  (`EventAnalytics`) run as independent lifecycles matching native UniFi
+  cameras: pixel motion (`MD`) arrives over the same Baichuan push channel
+  (port 9000, zero extra camera sessions) and confirmed AI detections also
+  maintain an active motion window, with per-object crops and full-frame
+  thumbnails valid under Protect 7.3's strict `ds` event schema.
 - **Real, frame-aligned detection boxes** — the Baichuan fan-out
   service decodes the camera's own detection rectangles (the same boxes
   the Reolink app draws) and posts them at ~100 ms coalesced cadence

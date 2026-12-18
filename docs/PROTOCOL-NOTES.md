@@ -97,6 +97,21 @@ dropped with `AJV_PARSE_ERROR` in the service logs. Requirements:
   live-view startup. A generic ack is sufficient.
 - Camera-side, a short GOP (this deployment uses gop = 1 via Reolink's
   `SetEnc`) minimizes viewer-join latency.
+- **`EventAnalytics` (motion) vs `EventSmartDetect` (smart detection) are
+  independent streams:** real UniFi cameras emit *both* `EventAnalytics`
+  (`edgeType: "start"|"stop"`, which creates a Protect `motion` event and sets
+  `isMotionDetected = true`) and `EventSmartDetect` (`edgeType: "enter"|
+  "moving"|"leave"`, which creates a `smartDetectZone` event). Sending only
+  `EventSmartDetect` leaves `isMotionDetected` permanently `false`, breaking
+  Protect motion timelines and downstream motion consumers (Home Assistant
+  `binary_sensor.*_motion`, Scrypted HKSV). `UnifiCamBase` allocates distinct
+  monotonic `eventId`s for both lifecycles, captures snapshots into separate
+  scratch files (`analyticsnap-*.jpg` vs `motionsnap-*.jpg`) using unique
+  per-call `.part` files and single-flight `get_snapshot()` coalescing, sends
+  `motionHeatmap: ""` on stop (skipping `motionHeatmap` upload requests), and
+  honors `ChangeSmartMotionSettings.enable`. `RTSPCam` drives `EventAnalytics`
+  from a lock-serialized union of Reolink Baichuan `MD` push
+  (`host.motion_detected(0)` on `cmd_id=33`) and active confirmed AI events.
 
 ## 4. Reolink Baichuan AI Boxes: the type1/type2 Swap
 

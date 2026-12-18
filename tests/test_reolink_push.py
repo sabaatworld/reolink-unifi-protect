@@ -52,6 +52,15 @@ def cam():
 
     c.trigger_motion_start = start
     c.trigger_motion_stop = stop
+
+    async def analytics_start(*, frame_wall_ms=None):
+        c._analytics_event_ts = 1.0
+
+    async def analytics_stop():
+        c._analytics_event_ts = None
+
+    c.trigger_analytics_start = analytics_start
+    c.trigger_analytics_stop = analytics_stop
     return c
 
 

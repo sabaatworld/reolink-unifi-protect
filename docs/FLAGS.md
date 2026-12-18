@@ -44,6 +44,7 @@ Every option of the `rtsp` source, generated from the argument parser. **New** m
 | `--reolink-ai-password` |  |  |  |
 | `--reolink-ai-interval` | `1.0` |  | Seconds between GetAiState polls |
 | `--reolink-push-ai` | off | **New** | Drive AI detections (person/vehicle/animal) from Baichuan push instead of polling GetAiState; implies the push connection |
+| `--reolink-push-motion` / `--no-reolink-push-motion` | auto (on with `--reolink-push-ai`) | **New** | Drive Protect motion events (`EventAnalytics`) from Reolink Baichuan pixel-motion (`MD`) push over the existing push connection; confirmed AI detections also maintain a parallel motion window |
 | `--ai-min-confidence` | `0.75` |  | Ignore AI detections below this confidence (0-1) |
 | `--ai-min-movement` | `10` |  | Suppress boxes until they move this far (0-1000 units; kills stationary false positives like buildings; 0 disables) |
 | `--ai-movement-box-ratio` | `0.25` |  | Movement must also exceed this fraction of the box's smaller side, so box-size jitter on large static objects doesn't count as motion (0 = use --ai-min-movement only) |

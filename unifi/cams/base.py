@@ -74,6 +74,20 @@ class UnifiCamBase(metaclass=ABCMeta):
         # docker.img in a few days.
         self._motion_snapshot_file: Optional[Path] = None
         self._motion_snapshot_task: Optional[asyncio.Task] = None
+        # Independent EventAnalytics (generic motion) snapshot & lifecycle
+        # state, decoupled from EventSmartDetect so both can run concurrently
+        # without colliding on eventId, snapshots, or stop guards.
+        self._analytics_snapshot: Optional[Path] = None
+        self._analytics_snapshot_file: Optional[Path] = None
+        self._analytics_snapshot_task: Optional[asyncio.Task] = None
+        self._event_id_seq: int = 0
+        self._analytics_event_id: Optional[int] = None
+        self._analytics_event_ts: Optional[float] = None
+        self._analytics_start_wall_ms: Optional[int] = None
+        self._analytics_starting: bool = False
+        self._analytics_stopping: bool = False
+        self._legacy_analytics_active: bool = False
+        self.motion_detect_enabled: Optional[bool] = None
         # Per-object cropped snapshots for the current smart event.
         # Announced in the stop payload's smartDetectSnapshots; Protect
         # then fetches each by filename (GetRequest) and uses the square
@@ -630,6 +644,132 @@ class UnifiCamBase(metaclass=ABCMeta):
             self.logger.warning(f"Ringing Protect failed: {e}")
 
     # API for subclasses
+    def _next_event_id(self) -> int:
+        eid = max(
+            getattr(self, "_event_id_seq", 0),
+            getattr(self, "_motion_event_id", 0),
+        )
+        self._event_id_seq = eid + 1
+        return eid
+
+    async def trigger_analytics_start(
+        self,
+        *,
+        frame_wall_ms: Optional[int] = None,
+    ) -> None:
+        if (
+            getattr(self, "_analytics_event_ts", None)
+            or getattr(self, "_analytics_starting", False)
+            or getattr(self, "motion_detect_enabled", None) is False
+        ):
+            return
+        self._analytics_starting = True
+        try:
+            now_ms = int(round(time.time() * 1000))
+            stamp = (
+                self._valid_stamp_ms(frame_wall_ms, now_ms)
+                if frame_wall_ms is not None
+                else now_ms
+            )
+            eid = self._next_event_id()
+            uptime = int(self.get_uptime())
+            payload: dict[str, Any] = {
+                "clockBestMonotonic": uptime,
+                "clockBestWall": stamp,
+                "clockMonotonic": uptime,
+                "clockStream": uptime,
+                "clockStreamRate": 1000,
+                "clockWall": stamp,
+                "edgeType": "start",
+                "eventId": eid,
+                "eventType": "motion",
+                "levels": {"0": 47},
+                "motionHeatmap": "",
+                "motionSnapshot": "",
+            }
+            self.logger.info(f"Triggering analytics motion start (idx: {eid})")
+            await self.send(self.gen_event("EventAnalytics", payload))
+            self._analytics_event_id = eid
+            self._analytics_event_ts = time.time()
+            self._analytics_start_wall_ms = stamp
+
+            prev_task = getattr(self, "_analytics_snapshot_task", None)
+            if prev_task is not None and not prev_task.done():
+                prev_task.cancel()
+            self._analytics_snapshot_task = asyncio.create_task(
+                self._capture_analytics_snapshot()
+            )
+        finally:
+            self._analytics_starting = False
+
+    async def _capture_analytics_snapshot(self) -> None:
+        dst = self._analytics_snapshot_scratch()
+        part = dst.with_name(dst.name + ".part")
+        try:
+            src = await self.get_snapshot()
+            if asyncio.current_task() is not getattr(
+                self, "_analytics_snapshot_task", None
+            ):
+                return
+            shutil.copyfile(src, part)
+            os.replace(part, dst)
+            self.logger.debug(f"Captured analytics snapshot to {dst}")
+            self._analytics_snapshot = dst
+        except (FileNotFoundError, asyncio.CancelledError):
+            part.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            part.unlink(missing_ok=True)
+            self.logger.debug(f"Analytics snapshot capture failed: {exc}")
+
+    async def trigger_analytics_stop(self) -> None:
+        if not getattr(self, "_analytics_event_ts", None) or getattr(
+            self, "_analytics_stopping", False
+        ):
+            return
+        self._analytics_stopping = True
+        try:
+            start_ts = self._analytics_event_ts
+            start_wall_ms = getattr(self, "_analytics_start_wall_ms", None)
+            eid = getattr(self, "_analytics_event_id", None)
+            snap_task = getattr(self, "_analytics_snapshot_task", None)
+            if snap_task is not None and not snap_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(snap_task), timeout=2.0)
+                except asyncio.CancelledError:
+                    if not snap_task.cancelled():
+                        raise
+                except Exception:
+                    pass
+            if getattr(self, "_analytics_event_ts", None) != start_ts:
+                return
+            uptime = int(self.get_uptime())
+            payload: dict[str, Any] = {
+                "clockBestMonotonic": uptime,
+                "clockBestWall": (
+                    start_wall_ms
+                    if start_wall_ms is not None
+                    else int(round(start_ts * 1000))
+                ),
+                "clockMonotonic": uptime,
+                "clockStream": uptime,
+                "clockStreamRate": 1000,
+                "clockWall": int(round(time.time() * 1000)),
+                "edgeType": "stop",
+                "eventId": eid,
+                "eventType": "motion",
+                "levels": {"0": 49},
+                "motionHeatmap": "",
+                "motionSnapshot": "motionsnap.jpg",
+            }
+            self.logger.info(f"Triggering analytics motion stop (idx: {eid})")
+            await self.send(self.gen_event("EventAnalytics", payload))
+            self._analytics_event_ts = None
+            self._analytics_event_id = None
+            self._analytics_start_wall_ms = None
+            self._legacy_analytics_active = False
+        finally:
+            self._analytics_stopping = False
+
     async def trigger_motion_start(
         self,
         object_type: Optional[SmartDetectObjectType] = None,
@@ -637,16 +777,19 @@ class UnifiCamBase(metaclass=ABCMeta):
         *,
         frame_wall_ms: Optional[int] = None,
     ) -> None:
+        if object_type is None:
+            was_active = bool(getattr(self, "_analytics_event_ts", None))
+            await self.trigger_analytics_start(frame_wall_ms=frame_wall_ms)
+            if not was_active and getattr(self, "_analytics_event_ts", None):
+                self._legacy_analytics_active = True
+            return
         if not self._motion_event_ts:
             # Event clocks use the same validated observation stamp as
             # the descriptors (30 s sanity window; stale/future/raw
             # sink stamps fall back to receipt time) so one batch never
             # carries two different clocks.
-            stamp = (
-                self._valid_stamp_ms(frame_wall_ms, int(round(time.time() * 1000)))
-                if object_type
-                else int(round(time.time() * 1000))
-            )
+            stamp = self._valid_stamp_ms(frame_wall_ms, int(round(time.time() * 1000)))
+            self._motion_event_id = self._next_event_id()
             payload: dict[str, Any] = {
                 # Real wall/monotonic clocks: Protect timestamps each
                 # descriptor sample off clockBestWall when persisting
@@ -666,59 +809,51 @@ class UnifiCamBase(metaclass=ABCMeta):
                 "motionHeatmap": "",
                 "motionSnapshot": "",
             }
-            if object_type:
-                if descriptors is None:
-                    # Synthetic centered box in Protect's 0-1000
-                    # [x, y, w, h] space (measured from real cameras'
-                    # smartDetectRaws) for callers with no coordinates.
-                    descriptors = [
-                        self.build_smart_descriptor(
-                            object_type.value,
-                            self.SYNTHETIC_BOX,
-                            0.9,
-                            self.synthetic_tracker_id(),
-                        )
-                    ]
-                payload.update(
-                    {
-                        "objectTypes": sorted({d["objectType"] for d in descriptors}),
-                        "edgeType": "enter",
-                        # zonesStatusesSchema: record of OBJECTS with a
-                        # status label — a bare number fails the whole
-                        # AJV message.
-                        "zonesStatus": {
-                            str(z): {"level": self.SMART_ZONE_LEVEL, "status": "enter"}
-                            for d in descriptors
-                            for z in d["zones"]
-                        }
-                        or {"1": {"level": self.SMART_ZONE_LEVEL, "status": "enter"}},
-                        "smartDetectSnapshot": "",
-                        **self.EMPTY_SNAPSHOT_FIELDS,
-                        # Protect 7.x validates this against its
-                        # smartDetectObjectsTransformMessage schema and
-                        # derives the event's smartDetectTypes ONLY from
-                        # non-stationary track descriptors; without them
-                        # (or without displayTimeoutMSec, which is
-                        # required) validation fails and the event saves
-                        # with smartDetectTypes [] — shown as generic
-                        # motion.
-                        "displayTimeoutMSec": self.SMART_DISPLAY_TIMEOUT_MS,
-                        "descriptors": descriptors,
+            if descriptors is None:
+                # Synthetic centered box in Protect's 0-1000
+                # [x, y, w, h] space (measured from real cameras'
+                # smartDetectRaws) for callers with no coordinates.
+                descriptors = [
+                    self.build_smart_descriptor(
+                        object_type.value,
+                        self.SYNTHETIC_BOX,
+                        0.9,
+                        self.synthetic_tracker_id(),
+                    )
+                ]
+            payload.update(
+                {
+                    "objectTypes": sorted({d["objectType"] for d in descriptors}),
+                    "edgeType": "enter",
+                    # zonesStatusesSchema: record of OBJECTS with a
+                    # status label — a bare number fails the whole
+                    # AJV message.
+                    "zonesStatus": {
+                        str(z): {"level": self.SMART_ZONE_LEVEL, "status": "enter"}
+                        for d in descriptors
+                        for z in d["zones"]
                     }
-                )
+                    or {"1": {"level": self.SMART_ZONE_LEVEL, "status": "enter"}},
+                    "smartDetectSnapshot": "",
+                    **self.EMPTY_SNAPSHOT_FIELDS,
+                    # Protect 7.x validates this against its
+                    # smartDetectObjectsTransformMessage schema and
+                    # derives the event's smartDetectTypes ONLY from
+                    # non-stationary track descriptors; without them
+                    # (or without displayTimeoutMSec, which is
+                    # required) validation fails and the event saves
+                    # with smartDetectTypes [] — shown as generic
+                    # motion.
+                    "displayTimeoutMSec": self.SMART_DISPLAY_TIMEOUT_MS,
+                    "descriptors": descriptors,
+                }
+            )
 
             self.logger.info(
                 f"Triggering motion start (idx: {self._motion_event_id})"
-                + f" for {object_type.value}"
-                if object_type
-                else ""
+                f" for {object_type.value}"
             )
-            await self.send(
-                self.gen_event(
-                    "EventSmartDetect" if object_type else "EventAnalytics",
-                    payload,
-                ),
-            )
+            await self.send(self.gen_event("EventSmartDetect", payload))
             self._motion_event_ts = time.time()
             self._motion_object_type = object_type
 
@@ -865,7 +1000,11 @@ class UnifiCamBase(metaclass=ABCMeta):
         await self.send(self.gen_event("EventSmartDetect", payload))
 
     async def trigger_motion_stop(self) -> None:
-        if not self._motion_event_ts or getattr(self, "_motion_stopping", False):
+        if not self._motion_event_ts:
+            if getattr(self, "_legacy_analytics_active", False):
+                await self.trigger_analytics_stop()
+            return
+        if getattr(self, "_motion_stopping", False):
             return
         self._motion_stopping = True
         try:
@@ -934,13 +1073,13 @@ class UnifiCamBase(metaclass=ABCMeta):
                 if motion_object_type
                 else ""
             )
-            await self.send(
-                self.gen_event(
-                    "EventSmartDetect" if motion_object_type else "EventAnalytics",
-                    payload,
-                ),
+            await self.send(self.gen_event("EventSmartDetect", payload))
+            self._motion_event_id = max(
+                self._motion_event_id + 1, getattr(self, "_event_id_seq", 0)
             )
-            self._motion_event_id += 1
+            self._event_id_seq = max(
+                getattr(self, "_event_id_seq", 0), self._motion_event_id
+            )
             self._motion_event_ts = None
             self._motion_object_type = None
         finally:
@@ -955,6 +1094,13 @@ class UnifiCamBase(metaclass=ABCMeta):
             os.close(fd)
             self._motion_snapshot_file = Path(name)
         return self._motion_snapshot_file
+
+    def _analytics_snapshot_scratch(self) -> Path:
+        if getattr(self, "_analytics_snapshot_file", None) is None:
+            fd, name = tempfile.mkstemp(prefix="analyticsnap-", suffix=".jpg")
+            os.close(fd)
+            self._analytics_snapshot_file = Path(name)
+        return self._analytics_snapshot_file
 
     # How long a finished per-object crop stays on disk once its event
     # is over. Protect fetches crops right after the stop payload, so
@@ -1002,21 +1148,25 @@ class UnifiCamBase(metaclass=ABCMeta):
                 del self._smart_snapshot_files[fname]
 
     def _remove_scratch_files(self) -> None:
-        snap_task = getattr(self, "_motion_snapshot_task", None)
-        if snap_task is not None and not snap_task.done():
-            snap_task.cancel()
-        self._motion_snapshot_task = None
+        for attr in ("_motion_snapshot_task", "_analytics_snapshot_task"):
+            snap_task = getattr(self, attr, None)
+            if snap_task is not None and not snap_task.done():
+                snap_task.cancel()
+            setattr(self, attr, None)
         for path in self._smart_snapshot_files.values():
             path.unlink(missing_ok=True)
         self._smart_snapshot_files = {}
-        if self._motion_snapshot_file is not None:
-            part = self._motion_snapshot_file.with_name(
-                self._motion_snapshot_file.name + ".part"
-            )
-            part.unlink(missing_ok=True)
-            self._motion_snapshot_file.unlink(missing_ok=True)
-            self._motion_snapshot_file = None
-        self._motion_snapshot = None
+        for file_attr, snap_attr in (
+            ("_motion_snapshot_file", "_motion_snapshot"),
+            ("_analytics_snapshot_file", "_analytics_snapshot"),
+        ):
+            snap_file = getattr(self, file_attr, None)
+            if snap_file is not None:
+                part = snap_file.with_name(snap_file.name + ".part")
+                part.unlink(missing_ok=True)
+                snap_file.unlink(missing_ok=True)
+                setattr(self, file_attr, None)
+            setattr(self, snap_attr, None)
 
     # A camera dropping off Wi-Fi used to hang a snapshot fetch for aiohttp's
     # default 5 minutes, and the timeout then escaped as a non-ClientError.
@@ -1034,13 +1184,20 @@ class UnifiCamBase(metaclass=ABCMeta):
                     self.logger.error(f"Error retrieving file {resp.status}")
                     return False
                 body = await resp.read()
-                # Atomic replace: the destination is read concurrently
-                # (motion-snapshot copies, upload handlers); writing it in
-                # place hands them truncated JPEGs that render grey/black.
-                tmp = dst.with_name(dst.name + ".part")
-                with tmp.open("wb") as f:
-                    f.write(body)
-                os.replace(tmp, dst)
+                # Atomic replace via a unique per-call temp file: concurrent
+                # snapshot fetches (e.g. analytics + smart detect) must never
+                # share a single .part path or hand readers truncated JPEGs.
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=dst.parent, prefix=f".{dst.name}.", suffix=".part"
+                )
+                tmp = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(body)
+                    os.replace(tmp, dst)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
                 return True
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
             # The exception text can carry the URL, and with it the password.
@@ -1827,6 +1984,13 @@ class UnifiCamBase(metaclass=ABCMeta):
                     }
                 )
                 break
+        if msg["functionName"] == "ChangeSmartMotionSettings" and isinstance(
+            payload.get("enable"), (bool, int)
+        ):
+            enabled = bool(payload["enable"])
+            self.motion_detect_enabled = enabled
+            self.logger.info(f"Protect motion detection enabled: {enabled}")
+            await self._on_motion_detect_enabled_changed(enabled)
         if msg["functionName"] == "ChangeSmartDetectSettings":
             self.smart_detect_zones = self._parse_zone_map(payload.get("zones"))
             self.smart_exclude_zones = self._parse_zone_map(payload.get("excludeZones"))
@@ -1841,6 +2005,10 @@ class UnifiCamBase(metaclass=ABCMeta):
                         f" classes {sorted(zone['object_types'] or ['any'])}"
                     )
         return self.gen_response(msg["functionName"], response_to=msg["messageId"])
+
+    async def _on_motion_detect_enabled_changed(self, enabled: bool) -> None:
+        if not enabled:
+            await self.trigger_analytics_stop()
 
     @staticmethod
     def _parse_zone_map(container: Any) -> dict:
@@ -1906,8 +2074,15 @@ class UnifiCamBase(metaclass=ABCMeta):
         if filename and filename in self._smart_snapshot_files:
             # Per-object crop announced in smartDetectSnapshots.
             path = self._smart_snapshot_files[filename]
-        elif snapshot_type in ["motionSnapshot", "smartDetectZoneSnapshot"]:
+        elif snapshot_type == "motionSnapshot":
+            path = getattr(self, "_analytics_snapshot", None) or self._motion_snapshot
+        elif snapshot_type == "smartDetectZoneSnapshot":
             path = self._motion_snapshot
+        elif snapshot_type == "motionHeatmap":
+            self.logger.debug("Skipping motionHeatmap upload (not generated)")
+            if msg["responseExpected"]:
+                return self.gen_response("GetRequest", response_to=msg["messageId"])
+            return None
         else:
             path = await self.get_snapshot()
             # The capture process this starts (or restarts) takes a moment to produce
@@ -2410,8 +2585,19 @@ class UnifiCamBase(metaclass=ABCMeta):
             self._sync_task = None
         await self._stop_talkback_listener()
         try:
-            await self.trigger_motion_stop()
+            for stop_fn in (self.trigger_motion_stop, self.trigger_analytics_stop):
+                try:
+                    await stop_fn()
+                except Exception:  # noqa: BLE001
+                    self.logger.debug("Event stop during close failed", exc_info=True)
         finally:
+            self._motion_event_ts = None
+            self._motion_object_type = None
+            self._analytics_event_ts = None
+            self._analytics_event_id = None
+            self._analytics_start_wall_ms = None
+            self._legacy_analytics_active = False
+            self.motion_detect_enabled = None
             self.close_streams()
             self._remove_scratch_files()
 

@@ -58,6 +58,9 @@ class RTSPCam(UnifiCamBase):
         self._ai_active = None
         self._ai_generation = 0
         self._push_fallback_task = None
+        self._analytics_reasons: set[str] = set()
+        self._md_last_event_ts: float = 0.0
+        self._snapshot_inflight: Optional[asyncio.Task] = None
         self._preset_coords: dict = {}
         # _preset_records is lazy-loaded from the durable state file by
         # _records() (absent here = not yet loaded).
@@ -318,6 +321,14 @@ class RTSPCam(UnifiCamBase):
             " instead of polling GetAiState; implies the push connection",
         )
         parser.add_argument(
+            "--reolink-push-motion",
+            default=None,
+            action=argparse.BooleanOptionalAction,
+            help="Drive Protect motion events (EventAnalytics) from Reolink"
+            " Baichuan pixel-motion (MD) push; defaults to enabled when"
+            " --reolink-push-ai is set",
+        )
+        parser.add_argument(
             "--reolink-isp",
             action="store_true",
             help="Write Protect's image settings (brightness, contrast, WDR, ...)"
@@ -511,10 +522,27 @@ class RTSPCam(UnifiCamBase):
     def _reolink_scheme(self) -> str:
         return getattr(self.args, "reolink_scheme", None) or "https"
 
+    def _reolink_push_motion_enabled(self) -> bool:
+        explicit = getattr(self.args, "reolink_push_motion", None)
+        if explicit is not None:
+            return bool(explicit)
+        return bool(getattr(self.args, "reolink_push_ai", False))
+
     async def get_snapshot(self) -> Path:
         img_file = Path(self.snapshot_dir, "screen.jpg")
         if self._http_snapshots():
-            await self._fetch_snapshot(img_file)
+            inflight = getattr(self, "_snapshot_inflight", None)
+            if inflight is None or inflight.done():
+                inflight = asyncio.create_task(self._fetch_snapshot(img_file))
+                self._snapshot_inflight = inflight
+            try:
+                await asyncio.shield(inflight)
+            finally:
+                if (
+                    getattr(self, "_snapshot_inflight", None) is inflight
+                    and inflight.done()
+                ):
+                    self._snapshot_inflight = None
         else:
             self.start_snapshot_stream()
         return img_file
@@ -573,7 +601,9 @@ class RTSPCam(UnifiCamBase):
         if self.args.reolink_ai_host and self.args.reolink_visitor_poll:
             self._visitor_task = asyncio.create_task(self._poll_reolink_visitor())
         if self.args.reolink_ai_host and (
-            self.args.reolink_push_button or self.args.reolink_push_ai
+            self.args.reolink_push_button
+            or self.args.reolink_push_ai
+            or self._reolink_push_motion_enabled()
         ):
             self._push_task = asyncio.create_task(self._push_reolink())
         if (
@@ -956,6 +986,9 @@ class RTSPCam(UnifiCamBase):
             if not self._motion_event_ts:
                 self.logger.info(f"AI boxes: {detail} — starting smart event")
                 self._ai_crops_made = set()
+                await self._set_analytics_reason(
+                    "ai", True, frame_wall_ms=frame_wall_ms
+                )
                 await self.trigger_motion_start(
                     SmartDetectObjectType(lead),
                     descriptors=descriptors,
@@ -1012,6 +1045,7 @@ class RTSPCam(UnifiCamBase):
         ):
             self.logger.info("AI boxes clear — ending smart event")
             await self.trigger_motion_stop()
+            await self._set_analytics_reason("ai", False)
             self._ai_active_lead = None
 
     async def _make_object_crop(
@@ -3567,6 +3601,7 @@ class RTSPCam(UnifiCamBase):
                     bc_only=True,
                 )
                 state = {"pressed": False}
+                push_motion = self._reolink_push_motion_enabled()
                 if self.args.reolink_push_ai:
                     # The library only tracks AI states for keys that already exist
                     # (normally created by its HTTP startup, which we skip on purpose).
@@ -3576,8 +3611,10 @@ class RTSPCam(UnifiCamBase):
                         "vehicle": False,
                         "dog_cat": False,
                     }
+                if push_motion and hasattr(host, "_motion_detection_states"):
+                    host._motion_detection_states[0] = False
 
-                def on_event(host=host, state=state) -> None:
+                def on_event(host=host, state=state, push_motion=push_motion) -> None:
                     if self.args.reolink_push_button:
                         now_pressed = bool(host.visitor_detected(0))
                         if now_pressed and not state["pressed"]:
@@ -3585,13 +3622,22 @@ class RTSPCam(UnifiCamBase):
                                 lambda: asyncio.ensure_future(self.trigger_ring())
                             )
                         state["pressed"] = now_pressed
+                    if push_motion and hasattr(host, "motion_detected"):
+                        md = bool(host.motion_detected(0))
+                        loop.call_soon_threadsafe(
+                            lambda md=md: asyncio.ensure_future(
+                                self._apply_md_state(md)
+                            )
+                        )
                     if self.args.reolink_push_ai:
                         states = {
                             k: bool(host.ai_detected(0, k))
                             for k in ("people", "vehicle", "dog_cat")
                         }
                         loop.call_soon_threadsafe(
-                            lambda: asyncio.ensure_future(self._apply_ai_states(states))
+                            lambda states=states: asyncio.ensure_future(
+                                self._apply_ai_states(states)
+                            )
                         )
 
                 await host.baichuan.login()
@@ -3603,12 +3649,14 @@ class RTSPCam(UnifiCamBase):
                 self.logger.info(
                     f"Baichuan push connected to {self.args.reolink_ai_host}"
                     f" (button={self.args.reolink_push_button},"
-                    f" ai={self.args.reolink_push_ai})"
+                    f" ai={self.args.reolink_push_ai},"
+                    f" motion={push_motion})"
                 )
                 lost_since = None
                 while True:
                     await asyncio.sleep(poll)
                     await self._expire_stale_ai()
+                    await self._expire_stale_md()
                     if host.baichuan.session_active:
                         lost_since = None
                     else:
@@ -3625,6 +3673,7 @@ class RTSPCam(UnifiCamBase):
                         await host.baichuan.logout()
                 except Exception:
                     pass
+            await self._apply_md_state(False, force_clear=True)
             await self._apply_ai_states({}, force_clear=True)
             if connected_at is not None and time.time() - connected_at >= stable:
                 delay = min_delay
@@ -3667,9 +3716,69 @@ class RTSPCam(UnifiCamBase):
             task.cancel()
         self._push_fallback_task = None
 
+    async def _reconcile_analytics_locked(
+        self, *, frame_wall_ms: Optional[int] = None
+    ) -> None:
+        reasons = self.__dict__.setdefault("_analytics_reasons", set())
+        active_ts = getattr(self, "_analytics_event_ts", None)
+        if reasons and not active_ts:
+            await self.trigger_analytics_start(frame_wall_ms=frame_wall_ms)
+        elif not reasons and active_ts:
+            await self.trigger_analytics_stop()
+
+    async def _set_analytics_reason(
+        self,
+        reason: str,
+        active: bool,
+        *,
+        frame_wall_ms: Optional[int] = None,
+    ) -> None:
+        lock = self.__dict__.setdefault("_analytics_lock", asyncio.Lock())
+        async with lock:
+            reasons = self.__dict__.setdefault("_analytics_reasons", set())
+            if active:
+                reasons.add(reason)
+            else:
+                reasons.discard(reason)
+            await self._reconcile_analytics_locked(frame_wall_ms=frame_wall_ms)
+
+    async def _on_motion_detect_enabled_changed(self, enabled: bool) -> None:
+        lock = self.__dict__.setdefault("_analytics_lock", asyncio.Lock())
+        async with lock:
+            if not enabled:
+                await self.trigger_analytics_stop()
+            else:
+                await self._reconcile_analytics_locked()
+
+    async def _apply_md_state(self, active: bool, *, force_clear: bool = False) -> None:
+        lock = self.__dict__.setdefault("_analytics_lock", asyncio.Lock())
+        async with lock:
+            reasons = self.__dict__.setdefault("_analytics_reasons", set())
+            if active and not force_clear:
+                self._md_last_event_ts = time.time()
+                reasons.add("md")
+            else:
+                reasons.discard("md")
+            await self._reconcile_analytics_locked()
+
+    async def _expire_stale_md(self) -> None:
+        lock = self.__dict__.setdefault("_analytics_lock", asyncio.Lock())
+        async with lock:
+            reasons = self.__dict__.setdefault("_analytics_reasons", set())
+            if (
+                "md" in reasons
+                and time.time() - getattr(self, "_md_last_event_ts", 0.0) > 90
+            ):
+                self.logger.warning(
+                    "Reolink MD (push): no motion update for 90s, clearing"
+                )
+                reasons.discard("md")
+                await self._reconcile_analytics_locked()
+
     async def _start_synthetic_event(self, desired) -> None:
         self.logger.info(f"Reolink AI (push): {desired.value} detected")
         self._ai_crops_made = set()  # per-event crop bookkeeping starts fresh
+        await self._set_analytics_reason("ai", True)
         await self.trigger_motion_start(desired)
         self._ai_active = desired
         # Push events carry no coordinates, so crop the same centred box
@@ -3752,6 +3861,7 @@ class RTSPCam(UnifiCamBase):
         elif desired is None and self._ai_active is not None:
             self.logger.info("Reolink AI (push): clear")
             await self.trigger_motion_stop()
+            await self._set_analytics_reason("ai", False)
             self._ai_active = None
 
     async def _expire_stale_ai(self) -> None:
@@ -3759,6 +3869,19 @@ class RTSPCam(UnifiCamBase):
         if self._ai_active is not None and time.time() - self._ai_last_event_ts > 90:
             self.logger.warning("Reolink AI (push): no events for 90s, clearing")
             await self._apply_ai_states({}, force_clear=True)
+        # Same safety net for box-started smart events if the fan-out wedges mid-event.
+        if (
+            getattr(self, "_motion_event_ts", None)
+            and self._ai_active is None
+            and getattr(self, "_sink_last_ts", 0.0) > 0
+            and time.time() - self._sink_last_ts > 30
+        ):
+            self.logger.warning(
+                "AI box sink silent for >30s mid-event — ending smart event"
+            )
+            await self.trigger_motion_stop()
+            await self._set_analytics_reason("ai", False)
+            self._ai_active_lead = None
 
     def _reolink_api_url(self, cmd: str) -> str:
         # Credentials are percent-encoded: a password containing &, #, + or %
@@ -3848,11 +3971,13 @@ class RTSPCam(UnifiCamBase):
                         active = None
                     elif desired and active is None:
                         self.logger.info(f"Reolink AI: {desired.value} detected")
+                        await self._set_analytics_reason("ai", True)
                         await self.trigger_motion_start(desired)
                         active = desired
                     elif desired is None and active is not None:
                         self.logger.info("Reolink AI: clear")
                         await self.trigger_motion_stop()
+                        await self._set_analytics_reason("ai", False)
                         active = None
                 except asyncio.CancelledError:
                     raise
@@ -3869,11 +3994,32 @@ class RTSPCam(UnifiCamBase):
 
     async def close(self) -> None:
         self._stop_snapshot_stream()
-        await super().close()
+        # Cancel push-fallback grace timer and push/visitor/sink before
+        # clearing analytics & AI state so no in-flight callback re-populates
+        # _analytics_reasons after reset, and Baichuan logout runs cleanly.
+        self._cancel_push_fallback()
+        for task_attr in ("_push_task", "_visitor_task"):
+            task = getattr(self, task_attr, None)
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                setattr(self, task_attr, None)
+        snap_inflight = getattr(self, "_snapshot_inflight", None)
+        if snap_inflight is not None and not snap_inflight.done():
+            snap_inflight.cancel()
+        self._snapshot_inflight = None
         if self.runner:
             await self.runner.cleanup()
+            self.runner = None
         if self.sink_runner:
             await self.sink_runner.cleanup()
+            self.sink_runner = None
+        self.__dict__.setdefault("_analytics_reasons", set()).clear()
+        self._md_last_event_ts = 0.0
+        self._ai_active = None
+        self._ai_active_lead = None
+        await super().close()
         fanout = getattr(self, "_fanout_task", None)
         if fanout is not None:
             fanout.cancel()  # the supervisor terminates the node process
