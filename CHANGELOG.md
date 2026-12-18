@@ -6,6 +6,10 @@ Changed, Deprecated, Removed, Fixed, Security. Empty ones are omitted.
 
 ## [Unreleased]
 
+- _Nothing yet._
+
+## [1.0.0] - 2026-12-17
+
 Initial `v1.0.0` release of this fork (first tagged release of the
 native Reolink → UniFi Protect bridge; the inherited `0.3.0` was never
 released here).
