@@ -8,12 +8,22 @@ import asyncio
 import hashlib
 import logging
 import re
+import shutil
 import struct
+import subprocess
 
 import pytest
 
 from unifi import talkback
-from unifi.talkback import RtspBackchannel, build_rtp, parse_sdp_backchannel
+from unifi.talkback import (
+    OpusOggFramer,
+    RtspBackchannel,
+    TalkbackBridge,
+    build_rtp,
+    opus_packet_samples,
+    parse_sdp_backchannel,
+    strip_rtp_header,
+)
 
 SDP = (
     "v=0\r\n"
@@ -31,6 +41,196 @@ def test_sdp_picks_the_sendonly_audio_track():
 
 def test_sdp_without_backchannel_returns_none():
     assert parse_sdp_backchannel("v=0\r\nm=video 0 RTP/AVP 96\r\n") is None
+
+
+def test_strip_rtp_header_plain_csrc_extension_padding():
+    assert strip_rtp_header(build_rtp(1, 0, 7, b"PAYLOAD", pt=111)) == b"PAYLOAD"
+    # CSRC entries extend the fixed header
+    pkt = build_rtp(1, 0, 7, b"X" * 8 + b"PAYLOAD", pt=111)
+    two_csrc = bytes([0x82, 111]) + pkt[2:12] + b"\x01\x02\x03\x04" * 2 + b"PAYLOAD"
+    assert strip_rtp_header(two_csrc) == b"PAYLOAD"
+    # header extension: one 32-bit word of extension data
+    ext = (
+        bytes([0x90, 111])
+        + pkt[2:12]
+        + struct.pack(">HH", 0xBEDE, 1)
+        + b"\xaa\xbb\xcc\xdd"
+        + b"PAYLOAD"
+    )
+    assert strip_rtp_header(ext) == b"PAYLOAD"
+    # padding: last byte is the pad count including itself
+    padded = build_rtp(1, 0, 7, b"PAYLOAD", pt=111)
+    padded = bytes([padded[0] | 0x20]) + padded[1:] + b"\x00\x00\x03"
+    assert strip_rtp_header(padded) == b"PAYLOAD"
+
+
+def test_strip_rtp_header_rejects_non_rtp_and_truncated():
+    assert strip_rtp_header(b"\xff\xf1\x50\x80" + b"\x00" * 20) is None  # ADTS sync
+    assert strip_rtp_header(b"\x90\xef\x00") is None
+    assert strip_rtp_header(b"") is None
+
+
+def test_opus_packet_samples_from_toc():
+    # config 31 (CELT 20 ms), frame-count code 0/1/3
+    assert opus_packet_samples(bytes([31 << 3])) == 960
+    assert opus_packet_samples(bytes([(31 << 3) | 1])) == 1920
+    assert opus_packet_samples(bytes([(31 << 3) | 3, 5])) == 5 * 960
+    # config 12 (hybrid 10 ms), code 2 -> two frames
+    assert opus_packet_samples(bytes([(12 << 3) | 2]) + b"\x0a\x0a") == 960
+    assert opus_packet_samples(b"") == 0
+
+
+def _ogg_crc_bitwise(data: bytes) -> int:
+    crc = 0
+    for b in data:
+        crc ^= b << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x04C11DB7) if crc & 0x80000000 else crc << 1
+            crc &= 0xFFFFFFFF
+    return crc
+
+
+def _parse_ogg_pages(stream: bytes):
+    pages = []
+    pos = 0
+    while pos < len(stream):
+        assert stream[pos : pos + 4] == b"OggS"
+        flags = stream[pos + 5]
+        granule, serial, seq, crc = struct.unpack_from("<qIII", stream, pos + 6)
+        nseg = stream[pos + 26]
+        segs = list(stream[pos + 27 : pos + 27 + nseg])
+        body_start = pos + 27 + nseg
+        body_len = sum(segs)
+        page = bytearray(stream[pos : body_start + body_len])
+        stored_crc = crc
+        page[22:26] = b"\x00" * 4
+        assert _ogg_crc_bitwise(bytes(page)) == stored_crc
+        seg_data = []
+        off = body_start
+        for s in segs:
+            seg_data.append(bytes(stream[off : off + s]))
+            off += s
+        pages.append(
+            {
+                "bos": bool(flags & 0x02),
+                "granule": granule,
+                "serial": serial,
+                "seq": seq,
+                "segments": segs,
+                "segment_data": seg_data,
+                "body": bytes(page[27 + nseg :]),
+            }
+        )
+        pos = body_start + body_len
+    return pages
+
+
+def test_opus_ogg_framer_structure_and_crc():
+    framer = OpusOggFramer(sample_rate=24000)
+    frame = bytes([31 << 3]) + b"\x55" * 40  # CELT 20 ms packet
+    stream = framer.header() + framer.frame(frame) + framer.frame(frame)
+    pages = _parse_ogg_pages(stream)
+    assert [p["seq"] for p in pages] == [0, 1, 2, 3]
+    assert pages[0]["bos"] and pages[0]["granule"] == 0
+    assert pages[0]["body"].startswith(b"OpusHead")
+    assert pages[1]["body"].startswith(b"OpusTags") and pages[1]["granule"] == 0
+    head = pages[0]["body"]
+    # OpusHead: rate field at offset 8+2+2
+    assert struct.unpack_from("<I", head, 12)[0] == 24000
+    assert pages[2]["granule"] == 960 and pages[3]["granule"] == 1920
+    assert pages[2]["body"] == frame
+    assert len({p["serial"] for p in pages}) == 1
+
+
+async def test_bridge_feed_strips_rtp_header():
+    bridge = TalkbackBridge(
+        "rtsp://127.0.0.1/s", "u", "p", logging.getLogger(), fmt="opus"
+    )
+    release = asyncio.Event()
+
+    async def fake_run():
+        await release.wait()
+
+    bridge._run = fake_run  # type: ignore[method-assign]
+    try:
+        bridge.feed(build_rtp(1, 0, 7, b"OPUSPkt", pt=111))
+        await asyncio.sleep(0.05)
+        assert bridge._queue.get_nowait() == b"OPUSPkt"
+        # legacy raw datagrams (not RTP) pass through untouched
+        bridge.feed(b"\xff\xf1raw-aac")
+        await asyncio.sleep(0.05)
+        assert bridge._queue.get_nowait() == b"\xff\xf1raw-aac"
+    finally:
+        release.set()
+        await bridge.close()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not available")
+def test_framed_opus_decodes_to_mulaw(tmp_path):
+    ogg = tmp_path / "tone.ogg"
+    enc = subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=24000",
+            "-t",
+            "0.5",
+            "-c:a",
+            "libopus",
+            "-f",
+            "ogg",
+            str(ogg),
+        ],
+        capture_output=True,
+    )
+    if enc.returncode != 0:
+        pytest.skip("ffmpeg without libopus")
+    # extract raw Opus packets (skip OpusHead/OpusTags header packets)
+    packets = []
+    current = b""
+    for page in _parse_ogg_pages(ogg.read_bytes()):
+        for seg_len, seg in zip(page["segments"], page["segment_data"]):
+            current += seg
+            if seg_len < 255:
+                packets.append(current)
+                current = b""
+    packets = [p for p in packets if not p.startswith((b"OpusHead", b"OpusTags"))]
+    assert packets
+    framer = OpusOggFramer(sample_rate=24000)
+    payload = framer.header() + b"".join(framer.frame(p) for p in packets)
+    dec = subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "ogg",
+            "-i",
+            "pipe:0",
+            "-ar",
+            "8000",
+            "-ac",
+            "1",
+            "-f",
+            "mulaw",
+            "pipe:1",
+        ],
+        input=payload,
+        capture_output=True,
+        timeout=30,
+    )
+    assert dec.returncode == 0, dec.stderr.decode()
+    out = dec.stdout
+    assert len(out) > 800  # ~0.5 s at 8 kHz mu-law
+    assert len(set(out)) > 8  # a tone, not silence/error bytes
 
 
 def test_rtp_header_layout():

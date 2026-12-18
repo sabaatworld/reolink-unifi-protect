@@ -1,0 +1,35 @@
+[Unit]
+Description=E1 Baichuan fan-out publisher (sub video + AI boxes)
+Wants=network-online.target reolink-e1-media.service
+After=network-online.target reolink-e1-media.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=e1-bridge
+Group=e1-bridge
+EnvironmentFile=/etc/reolink-e1-bridge/e1.env
+Environment="PROFILE=sub"
+Environment="PUBLISH_PATH=rtsp://127.0.0.1:18555/e1_sub_raw"
+Environment="VIDEO_FPS=15"
+Environment="SINK_URL=http://127.0.0.1:18100/detections"
+Environment="AI_POST_FAST_MS=100"
+Environment="AI_POST_HEARTBEAT_MS=400"
+Environment="PATH=/opt/reolink-e1-bridge/node/bin:/opt/reolink-e1-bridge/current/venv/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/opt/reolink-e1-bridge/node/bin/node /opt/reolink-e1-bridge/current/deploy/ai-fanout/fanout.mjs
+Restart=always
+RestartSec=2s
+KillMode=control-group
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=384M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

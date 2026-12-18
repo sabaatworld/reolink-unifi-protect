@@ -1,0 +1,41 @@
+# Native doorbell relay. Publisher-fed (main by the Baichuan fan-out,
+# sub by the ffmpeg worker unit);
+# the bridge reads loopback only. MediaMTX must not pull the camera itself:
+# its RTSP-source per-track timestamp origins skew audio vs video by
+# seconds on this camera (measured ~3.4 s), which the workers avoid by
+# publishing ffmpeg-normalized, aligned timestamps.
+logLevel: info
+logDestinations: [stdout]
+readTimeout: 18s
+writeTimeout: 18s
+writeQueueSize: 512
+api: false
+metrics: false
+pprof: false
+playback: false
+rtsp: true
+rtspAddress: 127.0.0.1:18554
+rtspTransports: [tcp]
+rtmp: false
+hls: false
+webrtc: false
+srt: false
+moq: false
+authMethod: internal
+authInternalUsers:
+  - user: any
+    ips: [127.0.0.1, '::1']
+    permissions:
+      - action: read
+        path: doorbell_main
+      - action: read
+        path: doorbell_sub
+      - action: publish
+        path: doorbell_main
+      - action: publish
+        path: doorbell_sub
+paths:
+  doorbell_main:
+    source: publisher
+  doorbell_sub:
+    source: publisher

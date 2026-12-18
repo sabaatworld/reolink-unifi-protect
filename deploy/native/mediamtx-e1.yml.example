@@ -1,0 +1,49 @@
+# Native E1 PTZ relay. Publisher-fed by the ffmpeg worker units and
+# the Baichuan fan-out (raw sub path);
+# the bridge reads loopback only. MediaMTX must not pull the camera itself:
+# its RTSP-source per-track timestamp origins skew audio vs video by
+# seconds on these cameras (measured ~3.4 s on the doorbell), which the
+# workers avoid by publishing ffmpeg-normalized, aligned timestamps.
+logLevel: info
+logDestinations: [stdout]
+readTimeout: 18s
+writeTimeout: 18s
+writeQueueSize: 512
+api: false
+metrics: false
+pprof: false
+playback: false
+rtsp: true
+rtspAddress: 127.0.0.1:18555
+rtspTransports: [tcp]
+rtmp: false
+hls: false
+webrtc: false
+srt: false
+moq: false
+authMethod: internal
+authInternalUsers:
+  - user: any
+    ips: [127.0.0.1, '::1']
+    permissions:
+      - action: read
+        path: e1_main
+      - action: read
+        path: e1_sub
+      - action: read
+        path: e1_sub_raw
+      - action: publish
+        path: e1_main
+      - action: publish
+        path: e1_sub
+      - action: publish
+        path: e1_sub_raw
+paths:
+  e1_main:
+    source: publisher
+  e1_sub:
+    source: publisher
+  # Raw camera sub stream published by the Baichuan fan-out; the
+  # VAAPI worker transcodes from this loopback path to e1_sub.
+  e1_sub_raw:
+    source: publisher

@@ -65,7 +65,7 @@ async def test_version_taken_from_nvr_internal_path(cam, monkeypatch):
     # by the NVR itself, version as a path segment, camera MAC last.
     monkeypatch.setattr(base.aiohttp, "ClientSession", NoNetwork)
     uri = (
-        "https://192.168.1.1:7444/internal/update/sav837gw/uvc/firmware/"
+        "https://192.0.2.1:7444/internal/update/sav837gw/uvc/firmware/"
         "5.5.31/AABBCC00C129"
     )
     await cam.process_upgrade(upgrade_msg(uri))
@@ -146,3 +146,92 @@ async def test_any_close_is_retried_not_fatal(cam, monkeypatch, exc):
     with pytest.raises(RetryableError):
         await cam._run(ClosingSocket(exc))
     await asyncio.sleep(0)  # let the watchdog stub finish
+
+
+async def test_boot_sync_adopts_api_latest_and_caches(cam, tmp_path, monkeypatch):
+    monkeypatch.setenv("STATE_DIRECTORY", str(tmp_path))
+
+    async def fetch_cam():
+        return {"firmwareVersion": "5.4.122", "latestFirmwareVersion": "5.4.132"}
+
+    monkeypatch.setattr(cam, "_fetch_protect_camera", fetch_cam)
+    await cam._sync_firmware_version()
+    assert cam.args.fw_version == "5.4.132"
+
+    cache_file = tmp_path / "firmware.json"
+    assert cache_file.exists()
+    import json
+
+    assert json.loads(cache_file.read_text()) == {
+        "version": 1,
+        "sysid": "0xa598",
+        "fw_version": "5.4.132",
+    }
+
+
+async def test_boot_sync_uses_cache_when_api_unavailable(cam, tmp_path, monkeypatch):
+    monkeypatch.setenv("STATE_DIRECTORY", str(tmp_path))
+    (tmp_path / "firmware.json").write_text(
+        '{"version": 1, "sysid": "0xa598", "fw_version": "5.4.140"}\n'
+    )
+
+    async def fetch_none():
+        return None
+
+    monkeypatch.setattr(cam, "_fetch_protect_camera", fetch_none)
+    await cam._sync_firmware_version()
+    assert cam.args.fw_version == "5.4.140"
+
+
+async def test_boot_sync_ignores_cache_from_different_sysid(cam, tmp_path, monkeypatch):
+    monkeypatch.setenv("STATE_DIRECTORY", str(tmp_path))
+    (tmp_path / "firmware.json").write_text(
+        '{"version": 1, "sysid": "0xa604", "fw_version": "5.9.99"}\n'
+    )
+
+    async def fetch_none():
+        return None
+
+    monkeypatch.setattr(cam, "_fetch_protect_camera", fetch_none)
+    await cam._sync_firmware_version()
+    assert cam.args.fw_version == "5.4.122"
+
+
+async def test_boot_sync_never_downgrades_and_ignores_junk(cam, tmp_path, monkeypatch):
+    monkeypatch.setenv("STATE_DIRECTORY", str(tmp_path))
+
+    async def fetch_cam():
+        return {"firmwareVersion": "5.4.100", "latestFirmwareVersion": "not-a-version"}
+
+    monkeypatch.setattr(cam, "_fetch_protect_camera", fetch_cam)
+    await cam._sync_firmware_version()
+    assert cam.args.fw_version == "5.4.122"
+
+
+async def test_process_upgrade_persists_adopted_version(cam, tmp_path, monkeypatch):
+    monkeypatch.setenv("STATE_DIRECTORY", str(tmp_path))
+    monkeypatch.setattr(base.aiohttp, "ClientSession", NoNetwork)
+    uri = (
+        "https://192.0.2.1:7444/internal/update/sav837gw/uvc/firmware/"
+        "5.6.27/AABBCC00C129"
+    )
+    await cam.process_upgrade(upgrade_msg(uri))
+    assert cam.args.fw_version == "5.6.27"
+    assert cam._load_cached_fw_version() == "5.6.27"
+
+
+async def test_api_sync_respects_cooldown_on_rapid_reconnect(
+    cam, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("STATE_DIRECTORY", str(tmp_path))
+    calls = 0
+
+    async def fetch_cam():
+        nonlocal calls
+        calls += 1
+        return {"firmwareVersion": "5.4.122", "latestFirmwareVersion": "5.4.132"}
+
+    monkeypatch.setattr(cam, "_fetch_protect_camera", fetch_cam)
+    await cam._sync_firmware_version()
+    await cam._sync_firmware_version()
+    assert calls == 1

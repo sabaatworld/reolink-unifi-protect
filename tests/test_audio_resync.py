@@ -74,6 +74,15 @@ def test_last_audio_codec_wins():
     assert cam.get_audio_resync_args("video1") == ""
 
 
+def test_base_args_skip_input_analysis(monkeypatch):
+    # Protect allows 5 s for FLV metadata on a new ingest; FFmpeg's default
+    # 5 s input analysis would consume the whole window before first output.
+    monkeypatch.setattr("unifi.cams.base.subprocess.check_output", lambda _: b"")
+    cam = make_cam(camera_type=RTSPCam)
+    argv = shlex.split(cam.get_base_ffmpeg_args("video1"))
+    assert argv[argv.index("-analyzeduration") + 1] == "0"
+
+
 async def test_pipeline_places_the_filter_before_the_output(monkeypatch):
     cam = make_cam(camera_type=RTSPCam)
     monkeypatch.setattr("unifi.cams.base.subprocess.check_output", lambda _: b"")

@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -72,6 +73,7 @@ class UnifiCamBase(metaclass=ABCMeta):
         # across events: one leaked ~2MB JPEG per event filled the host's
         # docker.img in a few days.
         self._motion_snapshot_file: Optional[Path] = None
+        self._motion_snapshot_task: Optional[asyncio.Task] = None
         # Per-object cropped snapshots for the current smart event.
         # Announced in the stop payload's smartDetectSnapshots; Protect
         # then fetches each by filename (GetRequest) and uses the square
@@ -284,6 +286,20 @@ class UnifiCamBase(metaclass=ABCMeta):
         """Called for Protect's Preset/Home messages (home view is slot -1)."""
         return
 
+    async def ptz_auto_track_settings(
+        self, payload: dict[str, Any]
+    ) -> Optional[dict[str, Any]]:
+        """Called for Protect's ChangePTZAutoTrackSettings message.
+
+        Return a dict to answer with it as the response payload (the
+        empty-payload timeout query), or None for the generic ack.
+        """
+        return None
+
+    async def ptz_zoom(self, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Called for Protect's Zoom message (slider/buttons)."""
+        return None
+
     @abstractmethod
     async def get_snapshot(self) -> Path:
         raise NotImplementedError("You need to write this!")
@@ -342,6 +358,13 @@ class UnifiCamBase(metaclass=ABCMeta):
         # unifi.hevc_flv rewrite before clock_sync.
         if self._lo_h265_transcoding(stream_index):
             return True
+        if (
+            stream_index in ("video2", "video3")
+            and getattr(self.args, "lo_codec", "h264") == "h265"
+        ):
+            # Worker-pre-encoded HEVC lo: copied, not transcoded here, but
+            # its stock-FLV tags still need the hevc_flv rewrite.
+            return True
         return (
             stream_index in ("", "video1")
             and getattr(self.args, "hi_codec", "h264") == "h265"
@@ -354,8 +377,8 @@ class UnifiCamBase(metaclass=ABCMeta):
             args += " -an"
         return args
 
-    # Some cameras (seen on a Reolink doorbell) stamp audio RTP packets with
-    # jittery times: 64 ms AAC frames arrive stamped 3 to 200 ms apart. The
+    # Some Reolink cameras stamp audio RTP packets with jittery
+    # times: 64 ms AAC frames arrive stamped 3 to 200 ms apart. The
     # AAC encoder copies that jitter into the FLV timestamps, and Protect's
     # browser player then gets overlapping and missing audio and never
     # starts. aresample with async rebuilds a continuous audio timeline:
@@ -445,15 +468,15 @@ class UnifiCamBase(metaclass=ABCMeta):
         # keeps a camera-level videoCodec (default h264) that governs decode,
         # and the "enhanced encoding" (H.265) option only exists when the
         # camera's featureFlags.videoCodecs contains "h265" (observed empty
-        # for this proxy vs ["h264","h265",...] on real G6/Doorbell cams).
+        # for this proxy vs ["h264","h265",...] on real UniFi cameras).
         # Protect renames feature keys on ingest (videoMode->videoModes,
         # motionDetect->motionAlgorithms), so the camera-side key for the
         # codec list is uncertain — send singular and plural forms; unknown
         # keys are ignored.
-        # Vocabulary matched to a real G5's measured hello (rjmotion/finch):
+        # Vocabulary matched to a real camera's measured hello (rjmotion/finch):
         # plural key names, mic as an int, capability booleans alongside.
         codecs = ["h264"]
-        if self._emits_h265("video1") or self._lo_h265_transcoding("video2"):
+        if self._emits_h265("video1") or self._emits_h265("video2"):
             codecs.append("h265")
         flags = {
             "mic": 1,
@@ -495,6 +518,26 @@ class UnifiCamBase(metaclass=ABCMeta):
             # Protect derives isPtz from the short `ptz` key (like `speaker`)
             flags["ptz"] = True
             flags["isPtz"] = True
+            # Protect derives supportPtzVehicleTracking /
+            # supportPtzTrackingTimeout from these smartDetect entries
+            # and rejects vehicle auto-tracking without the former.
+            # Vehicle support is per-camera config (--ptz-auto-track-vehicle);
+            # the timeout entry only makes sense with advertised tracking.
+            tracking_flags = ["PTZTrackingTimeout"]
+            if getattr(self.args, "ptz_auto_track_vehicle", True):
+                tracking_flags.insert(0, "PTZVehicleTracking")
+            flags["smartDetect"] = [*flags["smartDetect"], *tracking_flags]
+            zoom_steps = int(getattr(self.args, "ptz_zoom_steps", 0) or 0)
+            if zoom_steps > 0:
+                # Protect derives canOpticalZoom from `opticalZoom` and
+                # the zoom slider range/labels from zoom.steps/.ratio.
+                flags["opticalZoom"] = True
+                flags["canOpticalZoom"] = True
+                flags["zoom"] = {
+                    "ratio": int(getattr(self.args, "ptz_zoom_ratio", 0) or 0) or 1,
+                    "steps": {"min": 0, "max": zoom_steps, "step": 1},
+                    "degrees": {"min": None, "max": None, "step": None},
+                }
         if getattr(self.args, "speaker", False):
             # Protect maps hasSpeaker from the camera's short `speaker` key
             flags["speaker"] = True
@@ -595,9 +638,15 @@ class UnifiCamBase(metaclass=ABCMeta):
         frame_wall_ms: Optional[int] = None,
     ) -> None:
         if not self._motion_event_ts:
-            stamp = frame_wall_ms if object_type else None
-            if stamp is None:
-                stamp = int(round(time.time() * 1000))
+            # Event clocks use the same validated observation stamp as
+            # the descriptors (30 s sanity window; stale/future/raw
+            # sink stamps fall back to receipt time) so one batch never
+            # carries two different clocks.
+            stamp = (
+                self._valid_stamp_ms(frame_wall_ms, int(round(time.time() * 1000)))
+                if object_type
+                else int(round(time.time() * 1000))
+            )
             payload: dict[str, Any] = {
                 # Real wall/monotonic clocks: Protect timestamps each
                 # descriptor sample off clockBestWall when persisting
@@ -673,21 +722,38 @@ class UnifiCamBase(metaclass=ABCMeta):
             self._motion_event_ts = time.time()
             self._motion_object_type = object_type
 
-            # Capture snapshot at beginning of motion event for thumbnail.
-            # Written next to the destination and swapped in atomically:
-            # an upload of the previous event's snapshot may still hold
-            # the old inode open.
-            dst = self._motion_snapshot_scratch()
-            part = dst.with_name(dst.name + ".part")
-            try:
-                shutil.copyfile(await self.get_snapshot(), part)
-                os.replace(part, dst)
-                self.logger.debug(f"Captured motion snapshot to {dst}")
-                self._motion_snapshot = dst
-            except FileNotFoundError:
-                part.unlink(missing_ok=True)
+            # Capture snapshot asynchronously at event start so a slow camera
+            # HTTP snapshot (~0.8 s) never stalls the AI box sink between the
+            # enter frame and the first moving update. Written next to the
+            # destination and swapped in atomically: an upload of the previous
+            # event's snapshot may still hold the old inode open.
+            prev_task = getattr(self, "_motion_snapshot_task", None)
+            if prev_task is not None and not prev_task.done():
+                prev_task.cancel()
+            self._motion_snapshot_task = asyncio.create_task(
+                self._capture_motion_snapshot()
+            )
 
-    # Slightly above the sidecar's report interval so each box is
+    async def _capture_motion_snapshot(self) -> None:
+        dst = self._motion_snapshot_scratch()
+        part = dst.with_name(dst.name + ".part")
+        try:
+            src = await self.get_snapshot()
+            if asyncio.current_task() is not getattr(
+                self, "_motion_snapshot_task", None
+            ):
+                return
+            shutil.copyfile(src, part)
+            os.replace(part, dst)
+            self.logger.debug(f"Captured motion snapshot to {dst}")
+            self._motion_snapshot = dst
+        except (FileNotFoundError, asyncio.CancelledError):
+            part.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            part.unlink(missing_ok=True)
+            self.logger.debug(f"Motion snapshot capture failed: {exc}")
+
+    # Slightly above the fan-out's report interval so each box is
     # replaced before it lingers — 5000 painted a comet trail of
     # stale positions behind moving subjects.
     SMART_DISPLAY_TIMEOUT_MS = 600
@@ -716,6 +782,15 @@ class UnifiCamBase(metaclass=ABCMeta):
     # Colours the real cameras draw each class in.
     BOX_COLORS = {"person": "red", "vehicle": "cyan", "animal": "white"}
 
+    @staticmethod
+    def _valid_stamp_ms(stamp_ms: Any, now_ms: int) -> int:
+        # Observation stamps must be real ints (bool is an int subclass
+        # — reject it explicitly) within a 30 s sanity window of now;
+        # anything else (missing/stale/future) falls back to receipt.
+        if type(stamp_ms) is int and abs(now_ms - stamp_ms) <= 30_000:
+            return stamp_ms
+        return now_ms
+
     def build_smart_descriptor(
         self,
         object_type: str,
@@ -723,13 +798,14 @@ class UnifiCamBase(metaclass=ABCMeta):
         confidence: float,
         tracker_id: int,
         zones: Optional[list] = None,
+        stamp_ms: Optional[int] = None,
     ) -> dict[str, Any]:
         # Shape per Protect 7.x's smartDetectObjectsTransformMessage
-        # schema, field for field what a real G5's frames carry (read from ds's
-        # payloads.jsonl); coord is 0-1000 [x, y, w, h]. tracker_id must be
+        # schema, field for field what real cameras' frames carry (read from
+        # captured payloads); coord is 0-1000 [x, y, w, h]. tracker_id must be
         # STABLE per physical object across reports or the UI stacks a
         # new box per update instead of moving one.
-        now_ms = int(round(time.time() * 1000))
+        now_ms = self._valid_stamp_ms(stamp_ms, int(round(time.time() * 1000)))
         seen = self.__dict__.setdefault("_first_shown_ms", {})
         if len(seen) > 256:
             seen.clear()
@@ -764,9 +840,7 @@ class UnifiCamBase(metaclass=ABCMeta):
         """
         if not self._motion_event_ts or not descriptors:
             return
-        stamp = frame_wall_ms
-        if stamp is None:
-            stamp = int(round(time.time() * 1000))
+        stamp = self._valid_stamp_ms(frame_wall_ms, int(round(time.time() * 1000)))
         payload: dict[str, Any] = {
             "clockBestMonotonic": int(self.get_uptime()),
             "clockBestWall": stamp,
@@ -791,9 +865,23 @@ class UnifiCamBase(metaclass=ABCMeta):
         await self.send(self.gen_event("EventSmartDetect", payload))
 
     async def trigger_motion_stop(self) -> None:
-        motion_start_ts = self._motion_event_ts
-        motion_object_type = self._motion_object_type
-        if motion_start_ts:
+        if not self._motion_event_ts or getattr(self, "_motion_stopping", False):
+            return
+        self._motion_stopping = True
+        try:
+            motion_start_ts = self._motion_event_ts
+            motion_object_type = self._motion_object_type
+            snap_task = getattr(self, "_motion_snapshot_task", None)
+            if snap_task is not None and not snap_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(snap_task), timeout=2.0)
+                except asyncio.CancelledError:
+                    if not snap_task.cancelled():
+                        raise
+                except Exception:
+                    pass
+            if self._motion_event_ts != motion_start_ts:
+                return
             payload: dict[str, Any] = {
                 "clockBestMonotonic": int(self.get_uptime()),
                 "clockBestWall": int(round(motion_start_ts * 1000)),
@@ -855,6 +943,8 @@ class UnifiCamBase(metaclass=ABCMeta):
             self._motion_event_id += 1
             self._motion_event_ts = None
             self._motion_object_type = None
+        finally:
+            self._motion_stopping = False
 
     def update_motion_snapshot(self, path: Path) -> None:
         self._motion_snapshot = path
@@ -912,6 +1002,10 @@ class UnifiCamBase(metaclass=ABCMeta):
                 del self._smart_snapshot_files[fname]
 
     def _remove_scratch_files(self) -> None:
+        snap_task = getattr(self, "_motion_snapshot_task", None)
+        if snap_task is not None and not snap_task.done():
+            snap_task.cancel()
+        self._motion_snapshot_task = None
         for path in self._smart_snapshot_files.values():
             path.unlink(missing_ok=True)
         self._smart_snapshot_files = {}
@@ -962,9 +1056,9 @@ class UnifiCamBase(metaclass=ABCMeta):
         return self._msg_id
 
     async def init_adoption(self) -> None:
-        self.logger.info(
-            f"Adopting with token [{self.args.token[:4]}…] and mac [{self.args.mac}]"
-        )
+        if getattr(self.args, "sysid", None):
+            await self._sync_firmware_version()
+        self.logger.info(f"Adopting camera with mac [{self.args.mac}] (token omitted)")
         payload: dict[str, Any] = {
             "adoptionCode": self.args.token,
             "connectionHost": self.args.host,
@@ -1030,11 +1124,112 @@ class UnifiCamBase(metaclass=ABCMeta):
     #   https://<nvr>:7444/internal/update/sav837gw/uvc/firmware/5.5.31/<MAC>
     #   https://fw-download.ubnt.com/data/uvc/e7fc-sav837gw-5.4.132-<uuid>.bin
     FW_URI_VERSION = re.compile(r"(?:^|[/-])(\d+\.\d+\.\d+)(?=[/-]|\.bin$|$)")
+    FW_SHORT_VERSION = re.compile(r"^\d+\.\d+\.\d+$")
     # Legacy (pre-sysid) binaries carry a plaintext long-form version at
     # offset 4, e.g. UVC.S2L.v4.23.8.67.0eba6e3.200526.1046. The "v" plus
     # dotted numbers is required: current (sav837gw) binaries open with a
     # printable hex digest that a looser check adopted as the version.
     FW_HEADER_VERSION = re.compile(r"[A-Za-z0-9._-]*v\d+\.\d+\.\d+[A-Za-z0-9._-]*")
+
+    def _firmware_state_path(self) -> Optional[str]:
+        state_dir = os.environ.get("STATE_DIRECTORY", "").split(":")[0].strip()
+        if state_dir:
+            return os.path.join(state_dir, "firmware.json")
+        return None
+
+    def _load_cached_fw_version(self) -> Optional[str]:
+        path = self._firmware_state_path()
+        sysid = str(getattr(self.args, "sysid", "") or "").strip().lower()
+        if not path or not sysid:
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            self.logger.warning(f"Ignoring unreadable firmware cache {path}: {exc}")
+            return None
+        if not isinstance(data, dict):
+            return None
+        if str(data.get("sysid") or "").strip().lower() != sysid:
+            return None
+        fw = str(data.get("fw_version") or "").strip()
+        if not self.FW_SHORT_VERSION.fullmatch(fw):
+            return None
+        return fw
+
+    def _save_cached_fw_version(self, version: str) -> None:
+        path = self._firmware_state_path()
+        sysid = str(getattr(self.args, "sysid", "") or "").strip().lower()
+        if not path or not sysid or not self.FW_SHORT_VERSION.fullmatch(version):
+            return
+        payload = {"version": 1, "sysid": sysid, "fw_version": version}
+        tmp_path = None
+        try:
+            parent = os.path.dirname(path) or "."
+            os.makedirs(parent, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=parent,
+                prefix=".firmware.",
+                suffix=".tmp",
+                delete=False,
+                encoding="utf-8",
+            ) as tmp:
+                tmp_path = tmp.name
+                json.dump(payload, tmp)
+                tmp.write("\n")
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, path)
+        except OSError as exc:
+            self.logger.warning(f"Failed to persist firmware cache {path}: {exc}")
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    async def _fetch_protect_firmware_candidates(self) -> list[str]:
+        return []
+
+    async def _sync_firmware_version(self) -> None:
+        cached = self._load_cached_fw_version()
+        try:
+            api_candidates = await self._fetch_protect_firmware_candidates()
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning(f"Firmware API sync failed: {exc}")
+            api_candidates = []
+
+        raw_candidates: list[Optional[str]] = [
+            getattr(self.args, "fw_version", None),
+            cached,
+            *api_candidates,
+        ]
+        valid = [
+            v.strip()
+            for v in raw_candidates
+            if isinstance(v, str) and self.FW_SHORT_VERSION.fullmatch(v.strip())
+        ]
+        if not valid:
+            return
+
+        best = max(valid, key=packaging.version.parse)
+        current = getattr(self.args, "fw_version", None)
+        if best != current:
+            self.logger.info(f"Synced firmware version {current} -> {best}")
+            self.args.fw_version = best
+
+        best_from_api = best in [
+            v.strip() for v in api_candidates if isinstance(v, str)
+        ]
+        should_save = (
+            cached is not None
+            and packaging.version.parse(best) > packaging.version.parse(cached)
+        ) or (cached is None and best_from_api)
+        if should_save:
+            self._save_cached_fw_version(best)
 
     async def _fetch_firmware_header(self, url: str) -> bytes:
         headers = {"Range": "bytes=0-100"}
@@ -1074,6 +1269,10 @@ class UnifiCamBase(metaclass=ABCMeta):
             f"Pretending to upgrade firmware {self.args.fw_version} -> {version}"
         )
         self.args.fw_version = version
+        if getattr(self.args, "sysid", None) and self.FW_SHORT_VERSION.fullmatch(
+            version
+        ):
+            self._save_cached_fw_version(version)
 
     async def process_isp_settings(self, msg: AVClientRequest) -> AVClientResponse:
         payload = {
@@ -1140,26 +1339,33 @@ class UnifiCamBase(metaclass=ABCMeta):
             "video3": ["file:///dev/null"],
         }
 
-        if msg["payload"] is not None and "video" in msg["payload"]:
+        if msg["payload"] is not None and isinstance(msg["payload"].get("video"), dict):
             for k, v in msg["payload"]["video"].items():
-                if v:
-                    if "avSerializer" in v:
-                        vid_dst[k] = v["avSerializer"]["destinations"]
-                        if "/dev/null" in vid_dst[k]:
-                            self.stop_video_stream(k)
-                        elif "parameters" in v["avSerializer"]:
-                            self._streams[k] = stream = v["avSerializer"]["parameters"][
-                                "streamName"
-                            ]
-                            try:
-                                host, port = urllib.parse.urlparse(
-                                    v["avSerializer"]["destinations"][0]
-                                ).netloc.split(":")
-                                await self.start_video_stream(
-                                    k, stream, destination=(host, int(port))
-                                )
-                            except ValueError:
-                                pass
+                if not isinstance(v, dict):
+                    continue
+                serializer = v.get("avSerializer")
+                if not isinstance(serializer, dict):
+                    continue
+                destinations = serializer.get("destinations")
+                if not destinations:
+                    continue
+                vid_dst[k] = destinations
+                if "/dev/null" in vid_dst[k]:
+                    self.stop_video_stream(k)
+                elif (
+                    isinstance(serializer.get("parameters"), dict)
+                    and "streamName" in serializer["parameters"]
+                ):
+                    self._streams[k] = stream = serializer["parameters"]["streamName"]
+                    try:
+                        host, port = urllib.parse.urlparse(
+                            destinations[0]
+                        ).netloc.split(":")
+                        await self.start_video_stream(
+                            k, stream, destination=(host, int(port))
+                        )
+                    except ValueError:
+                        pass
 
         return self.gen_response(
             "ChangeVideoSettings",
@@ -1426,6 +1632,9 @@ class UnifiCamBase(metaclass=ABCMeta):
         )
 
     async def process_osd_settings(self, msg: AVClientRequest) -> AVClientResponse:
+        self.logger.info(
+            f"OSD settings payload: {json.dumps(msg.get('payload') or {})}"
+        )
         return self.gen_response(
             "ChangeOsdSettings",
             msg["messageId"],
@@ -1476,7 +1685,7 @@ class UnifiCamBase(metaclass=ABCMeta):
                 "defaultInterface": "eth0",
                 "dhcpLeasetime": 86400,
                 "dnsServer": "8.8.8.8 4.2.2.2",
-                "gateway": "192.168.103.1",
+                "gateway": "192.0.2.1",
                 "ipAddress": self.args.ip,
                 "linkDuplex": 1,
                 "linkSpeedMbps": 100,
@@ -1579,6 +1788,7 @@ class UnifiCamBase(metaclass=ABCMeta):
         # enabled classes live in an objectTypes list; honor them so the
         # Protect toggles actually control which events we forward.
         payload = msg.get("payload") or {}
+        self.logger.info(f"Smart-detect settings payload: {json.dumps(payload)[:3000]}")
         types: Optional[set] = None
         containers = [payload, payload.get("smartDetectSettings") or {}]
         # Classes may sit per smart-detect zone; the event types are the
@@ -1600,6 +1810,23 @@ class UnifiCamBase(metaclass=ABCMeta):
             self.logger.info(
                 f"Protect smart-detect classes: {sorted(self.smart_detect_enabled)}"
             )
+        # Per-class PTZ auto-tracking selection rides along with the
+        # smart-detect config as enablePTZAutoTracking{objectTypes,
+        # allowZoom} (payload top level); forward it to the camera hook.
+        for container in containers:
+            if not isinstance(container, dict):
+                continue
+            tracking = container.get("enablePTZAutoTracking")
+            if isinstance(tracking, dict) and isinstance(
+                tracking.get("objectTypes"), list
+            ):
+                await self.ptz_auto_track_settings(
+                    {
+                        "autoTrackingObjectTypes": tracking["objectTypes"],
+                        "autoTrackingWithZoom": tracking.get("allowZoom"),
+                    }
+                )
+                break
         if msg["functionName"] == "ChangeSmartDetectSettings":
             self.smart_detect_zones = self._parse_zone_map(payload.get("zones"))
             self.smart_exclude_zones = self._parse_zone_map(payload.get("excludeZones"))
@@ -1760,7 +1987,9 @@ class UnifiCamBase(metaclass=ABCMeta):
         return time.time() - self._init_time
 
     async def send(self, msg: AVClientRequest) -> None:
-        self.logger.debug(f"Sending: {msg}")
+        self.logger.debug(
+            "Sending [%s] message (payload omitted)", msg.get("functionName")
+        )
         ws = self._session
         if ws:
             await ws.send(json.dumps(msg).encode())
@@ -1770,7 +1999,7 @@ class UnifiCamBase(metaclass=ABCMeta):
         fn = m["functionName"]
 
         self.logger.info(f"Processing [{fn}] message")
-        self.logger.debug(f"Message contents: {m}")
+        self.logger.debug("Received [%s] message (payload omitted)", fn)
 
         if (("responseExpected" not in m) or (m["responseExpected"] is False)) and (
             fn
@@ -1783,6 +2012,8 @@ class UnifiCamBase(metaclass=ABCMeta):
                 "ContinuousMove",
                 "Preset",
                 "Home",
+                "Zoom",
+                "ChangePTZAutoTrackSettings",
                 "TurnOnColorNightVision",
             ]
         ):
@@ -1839,6 +2070,13 @@ class UnifiCamBase(metaclass=ABCMeta):
             await self.continuous_move(
                 payload.get("x", 0), payload.get("y", 0), payload.get("z", 0)
             )
+        elif fn == "ChangePTZAutoTrackSettings":
+            result = await self.ptz_auto_track_settings(m.get("payload") or {})
+            if isinstance(result, dict):
+                res = self.gen_response(fn, response_to=m["messageId"], payload=result)
+        elif fn == "Zoom":
+            self.logger.info(f"Zoom message: {json.dumps(m.get('payload') or {})}")
+            res = await self.ptz_zoom(m.get("payload") or {})
         elif fn == "GetCurrentPosition":
             position = await self.ptz_position()
             if position is not None:
@@ -1894,14 +2132,73 @@ class UnifiCamBase(metaclass=ABCMeta):
         self.logger.info(f"ChangeTalkbackSettings payload: {json.dumps(payload)}")
         if getattr(self.args, "speaker", False):
             port = int(payload.get("bindPort") or 7004)
-            await self._start_talkback_listener(port)
+            fmt = str(payload.get("typeFmt") or "aac").lower()
+            try:
+                rate = int(payload.get("samplingRate") or 24000)
+            except (TypeError, ValueError):
+                rate = 24000
+            await self._start_talkback_listener(port, fmt=fmt, sample_rate=rate)
         return self.gen_response(
             "ChangeTalkbackSettings", response_to=m["messageId"], payload=payload
         )
 
-    async def _start_talkback_listener(self, port: int) -> None:
-        if getattr(self, "_talkback_transport", None):
+    def _talkback_bind_addr(self) -> str:
+        # Bind the advertised camera IP when it is a local address, so two
+        # bridge instances on one host (distinct IPs, same Protect-assigned
+        # talk port) can coexist. When --ip is not local, bind the local
+        # source IP routing to Protect (--host) rather than 0.0.0.0 so a
+        # second instance on another local NIC/alias is never blocked.
+        ip = getattr(self.args, "ip", None)
+        if ip:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                probe.bind((ip, 0))
+                return ip
+            except OSError:
+                pass
+            finally:
+                probe.close()
+        host = getattr(self.args, "host", None)
+        if host:
+            route = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                route.connect((host, 1))
+                local_ip = route.getsockname()[0]
+                if local_ip and local_ip != "0.0.0.0":
+                    return local_ip
+            except OSError:
+                pass
+            finally:
+                route.close()
+        return "0.0.0.0"
+
+    async def _start_talkback_listener(
+        self, port: int, fmt: str = "aac", sample_rate: int = 24000
+    ) -> None:
+        if (
+            getattr(self, "_talkback_transport", None)
+            and getattr(self, "_talkback_port", None) == port
+            and getattr(self, "_talkback_fmt", None) == fmt
+        ):
             return
+        await self._stop_talkback_listener()
+        self._talkback_want = (port, fmt, sample_rate)
+        if not await self._bind_talkback_listener():
+            # Port held by another local instance (Protect assigns the
+            # same talk port to every camera): keep the camera alive and
+            # retry in the background instead of crashing the process.
+            self._talkback_retry_task = asyncio.create_task(self._talkback_retry_loop())
+
+    async def _talkback_retry_loop(self) -> None:
+        while getattr(self, "_talkback_want", None) and not getattr(
+            self, "_talkback_transport", None
+        ):
+            await asyncio.sleep(getattr(self, "_talkback_retry_s", 5.0))
+            if await self._bind_talkback_listener():
+                break
+
+    async def _bind_talkback_listener(self) -> bool:
+        port, fmt, sample_rate = self._talkback_want
         logger = self.logger
         bridge = None
         if getattr(self.args, "talkback_bridge", False) and getattr(
@@ -1914,8 +2211,12 @@ class UnifiCamBase(metaclass=ABCMeta):
                 self.args.reolink_ai_user,
                 self.args.reolink_ai_password,
                 logger,
+                fmt=fmt,
+                sample_rate=sample_rate,
             )
-            logger.info("Talkback bridge enabled (AAC -> G.711 -> ONVIF backchannel)")
+            logger.info(
+                f"Talkback bridge enabled ({fmt} -> G.711 -> ONVIF backchannel)"
+            )
 
         class _Probe(asyncio.DatagramProtocol):
             count = 0
@@ -1938,11 +2239,46 @@ class UnifiCamBase(metaclass=ABCMeta):
                         f" len={len(data)}{hdr} head={data[:16].hex()}"
                     )
 
+        bind_addr = self._talkback_bind_addr()
         loop = asyncio.get_running_loop()
-        self._talkback_transport, _ = await loop.create_datagram_endpoint(
-            _Probe, local_addr=("0.0.0.0", port)
-        )
-        self.logger.info(f"Talkback UDP listener on 0.0.0.0:{port}")
+        try:
+            self._talkback_transport, _ = await loop.create_datagram_endpoint(
+                _Probe, local_addr=(bind_addr, port)
+            )
+        except OSError as exc:
+            self.logger.warning(
+                f"Talkback UDP bind on {bind_addr}:{port} failed ({exc});" " will retry"
+            )
+            if bridge is not None:
+                await bridge.close()
+            self._talkback_transport = None
+            return False
+        self._talkback_bridge = bridge
+        self._talkback_port = port
+        self._talkback_fmt = fmt
+        self.logger.info(f"Talkback UDP listener on {bind_addr}:{port}")
+        return True
+
+    async def _stop_talkback_listener(self) -> None:
+        retry = getattr(self, "_talkback_retry_task", None)
+        self._talkback_retry_task = None
+        self._talkback_want = None
+        if retry is not None and retry is not asyncio.current_task():
+            retry.cancel()
+            await asyncio.gather(retry, return_exceptions=True)
+        transport = getattr(self, "_talkback_transport", None)
+        self._talkback_transport = None
+        self._talkback_port = None
+        self._talkback_fmt = None
+        if transport is not None:
+            transport.close()
+            await asyncio.sleep(
+                0
+            )  # release the UDP socket before a same-port reconnect
+        bridge = getattr(self, "_talkback_bridge", None)
+        self._talkback_bridge = None
+        if bridge is not None:
+            await bridge.close()
 
     def get_base_ffmpeg_args(self, stream_index: str = "") -> str:
         # No -use_wallclock_as_timestamps: stamping packets with network
@@ -1955,6 +2291,14 @@ class UnifiCamBase(metaclass=ABCMeta):
             "make_zero",
             "-fflags",
             "+genpts+discardcorrupt",
+            # Protect gives a new FLV ingest only 5 s to deliver metadata
+            # (waitForMetadata in its ms logs). FFmpeg's default 5 s input
+            # analysis alone can eat that window before the first byte is
+            # written, so Protect closes the socket and the stream respawns.
+            # RTSP carries stream parameters in SDP, so no probing is needed:
+            # start output as soon as packets arrive.
+            "-analyzeduration",
+            "0",
         ]
 
         try:
@@ -2060,6 +2404,11 @@ class UnifiCamBase(metaclass=ABCMeta):
             self._watchdog_task.cancel()
             self._watchdog_task = None
         self._cancel_request_tasks()
+        sync_task = getattr(self, "_sync_task", None)
+        if sync_task is not None:
+            sync_task.cancel()
+            self._sync_task = None
+        await self._stop_talkback_listener()
         try:
             await self.trigger_motion_stop()
         finally:
@@ -2078,8 +2427,8 @@ class UnifiCamBase(metaclass=ABCMeta):
     # (ffmpeg starved) or an NVR that dropped the FLV socket (nc gone). Both
     # silently stop recording. The watchdog restarts a stream that produces
     # no output for STREAM_SILENCE_LIMIT_SEC, or exited outright.
-    STREAM_WATCHDOG_INTERVAL_SEC = 15
-    STREAM_SILENCE_LIMIT_SEC = 45
+    STREAM_WATCHDOG_INTERVAL_SEC = 5
+    STREAM_SILENCE_LIMIT_SEC = 15
 
     async def _watch_streams(self) -> None:
         progress: dict[str, tuple[int, float]] = {}

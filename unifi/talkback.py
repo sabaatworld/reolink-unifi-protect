@@ -1,7 +1,10 @@
-"""Protect talkback (AAC/ADTS over UDP) -> camera speaker via an ONVIF RTSP backchannel.
+"""Protect talkback -> camera speaker via an ONVIF RTSP backchannel.
 
-Self-contained: RTSP client in plain asyncio plus ffmpeg (already in the image) for
-AAC -> G.711 mu-law 8 kHz. No sidecar.
+Protect negotiates the wire codec in ChangeTalkbackSettings: older versions
+send AAC/ADTS, current (7.x) sends Opus as serverudp-rtp. Either way the
+payload is decoded here and re-encoded to G.711 mu-law 8 kHz for the camera.
+Self-contained: RTSP client in plain asyncio plus ffmpeg (already in the
+image). No companion process.
 """
 
 import asyncio
@@ -48,6 +51,122 @@ def build_rtp(seq: int, ts: int, ssrc: int, payload: bytes, pt: int = 0) -> byte
         struct.pack(">BBHII", 0x80, pt & 0x7F, seq & 0xFFFF, ts & 0xFFFFFFFF, ssrc)
         + payload
     )
+
+
+def strip_rtp_header(data: bytes) -> Optional[bytes]:
+    """Payload of an RTP packet (CSRC list, header extension and padding
+    handled), or None if `data` is not a well-formed v2 RTP packet."""
+    if len(data) < 12 or data[0] >> 6 != 2:
+        return None
+    hdr = 12 + 4 * (data[0] & 0x0F)
+    if data[0] & 0x10:  # header extension
+        if len(data) < hdr + 4:
+            return None
+        hdr += 4 + 4 * int.from_bytes(data[hdr + 2 : hdr + 4], "big")
+    if len(data) < hdr:
+        return None
+    end = len(data)
+    if data[0] & 0x20:  # padding: last byte counts the pad bytes (incl. itself)
+        pad = data[-1]
+        if pad == 0 or pad > end - hdr:
+            return None
+        end -= pad
+    return data[hdr:end]
+
+
+def opus_packet_samples(payload: bytes) -> int:
+    """Samples at 48 kHz covered by one Opus packet (RFC 6716 TOC parse)."""
+    if not payload:
+        return 0
+    toc = payload[0]
+    config, code = toc >> 3, toc & 0x03
+    if config < 16:  # SILK (0-11) and hybrid (12-15): 10/20/40/60 ms by config%4
+        frame_ms = (10, 20, 40, 60)[config % 4]
+    else:  # CELT-only (16-31): 2.5/5/10/20 ms by config%4
+        frame_ms = (2.5, 5, 10, 20)[config % 4]
+    if code == 3:
+        if len(payload) < 2:
+            return 0
+        frames = payload[1] & 0x3F
+    elif code == 0:
+        frames = 1
+    else:
+        frames = 2
+    return int(frames * frame_ms * 48)
+
+
+_OGG_CRC_TABLE = []
+for _n in range(256):
+    _r = _n << 24
+    for _ in range(8):
+        _r = ((_r << 1) ^ 0x04C11DB7) if _r & 0x80000000 else _r << 1
+    _OGG_CRC_TABLE.append(_r & 0xFFFFFFFF)
+
+
+def _ogg_crc(data: bytes) -> int:
+    crc = 0
+    for b in data:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ _OGG_CRC_TABLE[((crc >> 24) ^ b) & 0xFF]
+    return crc
+
+
+def _ogg_page(
+    packets: list[bytes], granule: int, serial: int, seq: int, bos: bool = False
+) -> bytes:
+    """One Ogg page holding whole packets (no packet spans pages here)."""
+    segments = []
+    body = b""
+    for pkt in packets:
+        body += pkt
+        n = len(pkt)
+        while n >= 255:
+            segments.append(255)
+            n -= 255
+        segments.append(n)
+    header = (
+        b"OggS"
+        + bytes([0, 0x02 if bos else 0])
+        + struct.pack("<qII", granule, serial, seq)
+        + b"\x00\x00\x00\x00"  # CRC placeholder, filled below
+        + bytes([len(segments)])
+        + bytes(segments)
+    )
+    page = header + body
+    crc = _ogg_crc(page)
+    return page[:22] + struct.pack("<I", crc) + page[26:]
+
+
+class OpusOggFramer:
+    """Wraps raw Opus RTP payloads as an Ogg Opus stream for ffmpeg: header
+    page (OpusHead/OpusTags) then one packet per page with cumulative
+    48 kHz granule positions."""
+
+    def __init__(self, sample_rate: int = 24000, serial: int = 0x4F707573):
+        head = (
+            b"OpusHead"
+            + bytes([1, 1])  # version, channels
+            + struct.pack("<HihB", 0, sample_rate, 0, 0)  # preskip, rate, gain, map
+        )
+        tags = b"OpusTags" + struct.pack("<II", 0, 0)
+        self._serial = serial
+        self._seq = 0
+        self._granule = 0
+        # ffmpeg's ogg demuxer wants OpusHead and OpusTags on separate pages.
+        self._header = _ogg_page(
+            [head], 0, serial, self._next_seq(), bos=True
+        ) + _ogg_page([tags], 0, serial, self._next_seq())
+
+    def _next_seq(self) -> int:
+        seq = self._seq
+        self._seq += 1
+        return seq
+
+    def header(self) -> bytes:
+        return self._header
+
+    def frame(self, payload: bytes) -> bytes:
+        self._granule += opus_packet_samples(payload)
+        return _ogg_page([payload], self._granule, self._serial, self._next_seq())
 
 
 class RtspBackchannel:
@@ -243,28 +362,58 @@ class RtspBackchannel:
 
 
 class TalkbackBridge:
-    """Feeds Protect's ADTS AAC datagrams to the camera speaker; one active talk at a time."""
+    """Feeds Protect's talkback datagrams to the camera speaker; one active talk at a time.
+
+    `fmt` is the codec Protect negotiated in ChangeTalkbackSettings:
+    "opus" (serverudp-rtp on current Protect) or "aac" (legacy raw ADTS).
+    """
 
     IDLE_SECONDS = 3.0
 
     def __init__(
-        self, url: str, user: str, password: str, logger: logging.Logger
+        self,
+        url: str,
+        user: str,
+        password: str,
+        logger: logging.Logger,
+        fmt: str = "aac",
+        sample_rate: int = 24000,
     ) -> None:
         self.url, self.user, self.password, self.logger = url, user, password, logger
+        self.fmt = (fmt or "aac").lower()
+        self.sample_rate = int(sample_rate or 24000)
         self._queue: "asyncio.Queue[bytes]" = asyncio.Queue(maxsize=200)
         self._task: Optional[asyncio.Task] = None
+        self._closed = False
+
+    async def close(self) -> None:
+        self._closed = True
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        while not self._queue.empty():
+            self._queue.get_nowait()
 
     def feed(self, datagram: bytes) -> None:
+        if self._closed:
+            return
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run())
+        # Protect sends RTP packets (serverudp-rtp); older code fed whole
+        # datagrams to the AAC demuxer, which choked on the RTP headers.
+        payload = strip_rtp_header(datagram)
+        if payload is None:
+            payload = datagram  # legacy raw ADTS frame, no RTP header
         try:
-            self._queue.put_nowait(datagram)
+            self._queue.put_nowait(payload)
         except asyncio.QueueFull:
             pass
 
     async def _run(self) -> None:
         bc = RtspBackchannel(self.url, self.user, self.password, self.logger)
         ff = None
+        out_task = None
         try:
             await bc.open()
             ff = await asyncio.create_subprocess_exec(
@@ -281,7 +430,7 @@ class TalkbackBridge:
                 "-analyzeduration",
                 "0",
                 "-f",
-                "aac",
+                "ogg" if self.fmt == "opus" else "aac",
                 "-i",
                 "pipe:0",
                 "-ar",
@@ -308,13 +457,20 @@ class TalkbackBridge:
                     sent += 1
 
             out_task = asyncio.create_task(pump_out())
+            # Opus arrives as raw RTP payloads; ffmpeg's ogg demuxer needs
+            # Ogg framing (OpusHead page, then one packet per page).
+            framer = OpusOggFramer(self.sample_rate) if self.fmt == "opus" else None
+            if framer is not None:
+                assert ff.stdin
+                ff.stdin.write(framer.header())
+                await ff.stdin.drain()
             while True:
                 try:
                     data = await asyncio.wait_for(self._queue.get(), self.IDLE_SECONDS)
                 except asyncio.TimeoutError:
                     break
                 assert ff.stdin
-                ff.stdin.write(data)
+                ff.stdin.write(framer.frame(data) if framer is not None else data)
                 await ff.stdin.drain()
                 if out_task.done():
                     break
@@ -323,8 +479,12 @@ class TalkbackBridge:
         except Exception as e:
             self.logger.warning(f"Talkback bridge failed: {e!r}")
         finally:
+            if out_task is not None:
+                out_task.cancel()
+                await asyncio.gather(out_task, return_exceptions=True)
             if ff and ff.returncode is None:
                 ff.kill()
+                await ff.wait()
             await bc.close()
             while not self._queue.empty():
                 self._queue.get_nowait()

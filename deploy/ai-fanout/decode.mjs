@@ -3,9 +3,10 @@
 // Ported from nodelink-js's detection.ts walker, with one crucial
 // difference: nodelink dedupes the per-class wrapper copies (the camera
 // emits the SAME box under people/vehicle/animal wrappers) and picks a
-// winner by a fixed "specificity" rank where animal beats people — an
-// E1 Zoom heuristic that mislabels humans as animals on the Elite
-// Floodlight. We keep ALL copies so the caller can pick by per-copy
+// winner by a fixed "specificity" rank where animal beats people — a
+// heuristic from older firmware that mislabels humans as animals on
+// YOLO-World-generation cameras (PROTOCOL-NOTES §4). We keep ALL copies
+// so the caller can pick by per-copy
 // confidence and log the class-specific extra bytes for analysis.
 import lz4 from "lz4js";
 
@@ -106,15 +107,35 @@ function walk(buf, pos, end, type1, type2, out) {
   }
 }
 
+// Sticky frame-size latch: the size TLV is absent on ~40% of idle
+// frames, so normalization must use the last real size seen rather
+// than a per-frame default. see() with null/undefined leaves the
+// latch unchanged; the 896x480 default applies only before the
+// first TLV.
+export function createSizeLatch(defaultW = 896, defaultH = 480) {
+  let size = { w: defaultW, h: defaultH };
+  return {
+    see(w, h) {
+      if (typeof w === 'number' && typeof h === 'number' && w > 0 && h > 0) {
+        size = { w, h };
+      }
+      return size;
+    },
+    get size() {
+      return size;
+    },
+  };
+}
+
 export function decodeCopies(rawHeader) {
   // I-frames carry an 8-byte prefix before the marker; P-frames don't.
   const off = hasMarker(rawHeader, 8) ? 8 : hasMarker(rawHeader, 0) ? 0 : -1;
-  if (off < 0) return { copies: [], frameWidth: 896, frameHeight: 480 };
+  if (off < 0) return { copies: [], frameWidth: null, frameHeight: null };
   const copies = [];
   walk(rawHeader, off, rawHeader.length, 0, 0, copies);
 
-  let frameWidth = 896;
-  let frameHeight = 480;
+  let frameWidth = null;
+  let frameHeight = null;
   for (let i = off + 8; i + 7 <= rawHeader.length; i++) {
     if (
       rawHeader[i] === FRAME_SIZE_TLV[0] &&

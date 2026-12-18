@@ -1,5 +1,5 @@
 {
-  "name": "reolink-ai-sidecar",
+  "name": "reolink-ai-fanout",
   "private": true,
   "type": "module",
   "dependencies": {

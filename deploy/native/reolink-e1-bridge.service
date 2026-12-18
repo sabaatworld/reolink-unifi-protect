@@ -1,0 +1,54 @@
+[Unit]
+Description=Native Reolink E1 PTZ to UniFi Protect bridge
+Wants=network-online.target reolink-e1-media.service reolink-e1-worker-main.service reolink-e1-worker-sub.service reolink-e1-fanout.service
+After=network-online.target reolink-e1-media.service reolink-e1-worker-main.service reolink-e1-worker-sub.service reolink-e1-fanout.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=e1-bridge
+Group=e1-bridge
+StateDirectory=reolink-e1-bridge
+EnvironmentFile=/etc/reolink-e1-bridge/e1.env
+Environment="PATH=/opt/reolink-e1-bridge/node/bin:/opt/reolink-e1-bridge/current/venv/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+Environment="PYTHONDONTWRITEBYTECODE=1"
+WorkingDirectory=/opt/reolink-e1-bridge/current
+ExecStart=/opt/reolink-e1-bridge/current/venv/bin/unifi-cam-proxy \
+ --host ${NVR_IP} --cert /etc/reolink-e1-bridge/client.pem \
+ --mac ${CAM_MAC} --ip ${PROXY_IP} --name ${CAM_NAME} \
+ --model ${PROTECT_MODEL} --sysid ${PROTECT_SYSID} --platform ${PROTECT_PLATFORM} \
+ --fw-version ${PROTECT_FW_VERSION} \
+ rtsp --source rtsp://127.0.0.1:18555/e1_main rtsp://127.0.0.1:18555/e1_sub \
+ --rtsp-transport tcp --hi-codec h265 --hi-width 3840 --hi-height 2160 --hi-fps 20 \
+ --lo-codec h265 --lo-width 640 --lo-height 360 --lo-fps 15 \
+ --ffmpeg-args "-c:v copy -ar 16000 -ac 1 -c:a aac -b:a 32k" \
+ --reolink-ai-host ${CAM_IP} --reolink-ai-user=${CAM_USER} \
+ --reolink-scheme http --ptz --ptz-home-guard --ptz-zoom-steps 27 --ptz-zoom-ratio 5 --ptz-range-pan 0,7240 --ptz-range-tilt 0,945 --ptz-pan-travel-deg 355 --ptz-tilt-travel-deg 50 --spotlight --speaker --talkback-bridge \
+ --ptz-tracking-timeout-steps 10,20,30,60 --ptz-tracking-animal-mode link-person \
+ --ptz-auto-track-vehicle --ptz-move-max-speed 18 --ptz-zoom-speed-far 14 --ptz-zoom-speed-near 8 --flicker-auto-value Other \
+ --reolink-push-ai --reolink-snapshot --reolink-isp --reolink-reboot \
+ --protect-ring-user=${PROTECT_RING_USER} \
+ --ai-classes person,vehicle,animal --ai-min-confidence 0.75 --ai-min-movement 10 \
+ --ai-movement-box-ratio 0.25 \
+ --ai-sink-port 18100 \
+ --http-bind-address 127.0.0.1
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=96M,mode=1777
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryAccounting=yes
+MemoryHigh=384M
+MemoryMax=640M
+TasksMax=128
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

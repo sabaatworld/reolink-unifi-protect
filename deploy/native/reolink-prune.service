@@ -1,0 +1,8 @@
+[Unit]
+Description=Prune old bridge releases (keep newest 2 per instance)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/prune-releases.sh /opt/reolink-doorbell-bridge 2
+ExecStart=/usr/local/bin/prune-releases.sh /opt/reolink-e1-bridge 2

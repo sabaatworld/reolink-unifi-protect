@@ -94,7 +94,7 @@ async def test_silent_detection_expires(cam):
     assert cam._ai_active is None and cam.events[-1] == ("stop",)
 
 
-async def test_box_sidecar_takes_over_while_alive(cam):
+async def test_box_fanout_takes_over_while_alive(cam):
     cam._sink_last_ts = time.time()
     await cam._apply_ai_states(states(people=True))
     assert cam.events == []

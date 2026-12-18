@@ -187,7 +187,13 @@ def main(args):
             last_sync = timestamp
             # Insert a custom packet every so often for time synchronization
             data = FLVObject()
-            data["streamClock"] = int(timestamp)
+            # streamClock must use the same TrailerClock timeline as the
+            # 16-byte inter-tag trailers (not the raw FLV tag timestamp):
+            # Protect derives each frame's wall-clock from
+            # wallClock + (trailer_ms - streamClock), so any offset between
+            # raw media time and trailer_ts (e.g. a startup GOP burst from
+            # MediaMTX) shifts video in time relative to EventSmartDetect.
+            data["streamClock"] = int(round(trailer_ts * 1000))
             data["streamClockBase"] = 0
             # The wall-clock of THIS tag on the trailer timeline, not the
             # moment it arrived: with arrival time, a marker inside a burst

@@ -1,0 +1,10 @@
+# Local-build override for developers: layer it over the shipped
+# compose file and pass --build so the bridge image is built from
+# this checkout instead of pulled from GHCR:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+services:
+  reolink-floodlight-proxy:
+    build:
+      context: ..
+      dockerfile: Dockerfile.vaapi

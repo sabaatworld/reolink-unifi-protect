@@ -126,10 +126,10 @@ async def test_crop_source_frame_removed_after_crop(cam, fake_ffmpeg):
     cam._motion_event_ts = time.time()
     await cam._make_object_crop(1, "person", BOX)
     d = Path(cam.snapshot_dir)
-    assert not (d / "crop_src_1.jpg").exists()
+    assert not (d / "crop_src_0_1.jpg").exists()
     # The finished crop must survive: Protect fetches it after the stop payload.
-    assert (d / "detect_1.jpg").exists()
-    assert cam._smart_snapshot_files["detect_1.jpg"] == d / "detect_1.jpg"
+    assert (d / "detect_0_1.jpg").exists()
+    assert cam._smart_snapshot_files["detect_0_1.jpg"] == d / "detect_0_1.jpg"
 
 
 def age(path: Path, cam: RTSPCam) -> None:
@@ -159,23 +159,23 @@ async def test_crop_from_snapshot_stream_keeps_screen_jpg(
     await cam._make_object_crop(1, "person", BOX)
 
     assert screen.exists()
-    assert Path(cam.snapshot_dir, "detect_1.jpg").exists()
-    assert not Path(cam.snapshot_dir, "crop_src_1.jpg").exists()
+    assert Path(cam.snapshot_dir, "detect_0_1.jpg").exists()
+    assert not Path(cam.snapshot_dir, "crop_src_0_1.jpg").exists()
 
 
 async def test_stale_detect_crops_are_pruned(cam, fake_ffmpeg):
     await cam.trigger_motion_start(SmartDetectObjectType.PERSON)
     await cam._make_object_crop(1, "person", BOX)
     await cam.trigger_motion_stop()  # crop 1 now belongs to a finished event
-    old = Path(cam.snapshot_dir, "detect_1.jpg")
+    old = Path(cam.snapshot_dir, "detect_0_1.jpg")
     age(old, cam)
 
     await cam.trigger_motion_start(SmartDetectObjectType.PERSON)
     await cam._make_object_crop(2, "person", BOX)
 
     assert not old.exists()
-    assert "detect_1.jpg" not in cam._smart_snapshot_files
-    assert Path(cam.snapshot_dir, "detect_2.jpg").exists()
+    assert "detect_0_1.jpg" not in cam._smart_snapshot_files
+    assert Path(cam.snapshot_dir, f"detect_{cam._motion_event_id}_2.jpg").exists()
 
 
 async def test_crops_of_open_event_survive_pruning(cam, fake_ffmpeg):
@@ -183,25 +183,27 @@ async def test_crops_of_open_event_survive_pruning(cam, fake_ffmpeg):
     # get its crop announced and fetched at event stop.
     await cam.trigger_motion_start(SmartDetectObjectType.PERSON)
     await cam._make_object_crop(1, "person", BOX)
-    old = Path(cam.snapshot_dir, "detect_1.jpg")
+    old = Path(cam.snapshot_dir, "detect_0_1.jpg")
     age(old, cam)
 
     await cam._make_object_crop(2, "person", BOX)
 
     assert old.exists()
-    assert "detect_1.jpg" in cam._smart_snapshot_files
+    assert "detect_0_1.jpg" in cam._smart_snapshot_files
 
 
 async def test_fresh_detect_crops_are_kept(cam, fake_ffmpeg):
     cam._motion_event_ts = time.time()
     await cam._make_object_crop(1, "person", BOX)
     await cam._make_object_crop(2, "person", BOX)
-    assert Path(cam.snapshot_dir, "detect_1.jpg").exists()
-    assert "detect_1.jpg" in cam._smart_snapshot_files
+    assert Path(cam.snapshot_dir, "detect_0_1.jpg").exists()
+    assert "detect_0_1.jpg" in cam._smart_snapshot_files
 
 
 async def test_close_removes_scratch_files(cam, scratch):
     await cam.trigger_motion_start(SmartDetectObjectType.PERSON)
+    if cam._motion_snapshot_task is not None:
+        await cam._motion_snapshot_task
     snap = cam._motion_snapshot
     assert snap is not None and snap.exists()
 
@@ -211,3 +213,46 @@ async def test_close_removes_scratch_files(cam, scratch):
     assert list(Path(cam.snapshot_dir).iterdir()) == []
     assert not snap.exists()
     assert loose_files(scratch) == []
+
+
+async def test_slow_crop_cannot_attach_to_a_later_event(cam, monkeypatch):
+    cam._motion_event_ts = 1.0
+    cam._motion_event_id = 5
+
+    class Proc:
+        returncode = 0
+
+        async def wait(self):
+            cam._motion_event_id = 6
+            cam._motion_event_ts = 2.0
+            return 0
+
+    async def exec_(*argv, **kwargs):
+        Path(argv[-1]).write_bytes(FAKE_JPEG)
+        return Proc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_)
+    await cam._make_object_crop(42, "person", BOX)
+    assert cam._smart_snapshots == []
+
+
+async def test_box_report_keeps_placeholder_until_real_crop_is_ready(cam, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    cam.args.ai_classes = "person,vehicle,animal"
+    cam._motion_event_ts = time.time()
+    tid = cam.synthetic_tracker_id()
+    placeholder = Path(cam.snapshot_dir, f"detect_{cam._motion_event_id}_{tid}.jpg")
+    placeholder.write_bytes(FAKE_JPEG)
+    cam._smart_snapshot_files[placeholder.name] = placeholder
+    cam._smart_snapshots = [{"trackerID": tid, "smartDetectSnapshot": placeholder.name}]
+    monkeypatch.setattr(cam, "_filter_stationary", lambda boxes: boxes)
+    monkeypatch.setattr(cam, "_min_confidence", lambda kind: 0.0)
+    monkeypatch.setattr(cam, "trigger_motion_update", AsyncMock())
+    monkeypatch.setattr(cam, "_make_object_crop", AsyncMock())
+    await cam._on_ai_boxes(
+        [{"type": "person", "confidence": 0.9, "coord": BOX, "track_id": 42}]
+    )
+    await asyncio.sleep(0)
+    assert placeholder.exists()
+    assert cam._smart_snapshots[0]["trackerID"] == tid

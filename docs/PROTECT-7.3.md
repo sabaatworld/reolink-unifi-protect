@@ -1,4 +1,4 @@
-# UniFi Protect 7.3.x: what changed and what the proxy does about it
+# UniFi Protect 7.3.x: What Changed and What the Proxy Does About It
 
 Protect 7.3.70 moved smart-detect handling out of Protect's Node process into a
 native daemon, `ds` ("Unifi Protect Device Service", `/usr/bin/ds`, config
@@ -27,16 +27,16 @@ grep -E 'Failed to parse|not found' /srv/ds/logs/ds.log | tail
 `/srv/ds/logs/payloads.jsonl` holds decoded frames from real cameras (plain JSON,
 the same shape this proxy sends), which is the easiest way to copy a schema.
 
-## What `ds` requires (all implemented here)
+## What `ds` Requires (All Implemented Here)
 
 | `ds` message | Requirement | Where |
 |---|---|---|
 | ``missing field `level` `` | every `zonesStatus` entry needs an integer `level` next to `status` | `SMART_ZONE_LEVEL` in `unifi/cams/base.py` |
 | ``expected u32`` | `eventId` and `trackerID` must fit 32 bits, so keep the event counter small (do not seed it from the epoch) | `_motion_event_id` |
 | ``missing field `timeStamp` `` / ``expected an RFC 3339 formatted date`` | event envelopes need `timeStamp` as an RFC 3339 **string** | `gen_event()` |
-| ``Camera 02:4A:… not found`` | the handshake `camera-mac` header must be the 12-hex form Protect stores (no colons, uppercase) | `Core._headers()` |
+| ``Camera <camera-mac> not found`` | the handshake `camera-mac` header must be the 12-hex form Protect stores (no colons, uppercase) | `Core._headers()` |
 
-## Making events show up under Person / Animal / Vehicle
+## Making Events Show up under Person / Animal / Vehicle
 
 Protect's filter chips are driven by `metadata.detectedThumbnails`, which `ds`
 builds from the **leave** frame's `smartDetectSnapshots`. A frame without them is
@@ -50,7 +50,7 @@ stored as a bare event that the filters do not list. This proxy therefore:
 - announces a full-frame image (`smartDetectSnapshotFullFoV` and its size) so the
   event also gets `thumbnailFullfovId`, like a real camera's.
 
-## PTZ cameras (`--ptz`)
+## PTZ Cameras (`--ptz`)
 
 Protect shows the joystick only for a camera that declares a real PTZ model
 (`--sysid 0xa604 --platform CV25Z …`, "UVC AI PTZ Industrial"). Notes from testing
@@ -86,31 +86,47 @@ duration. A request without one uses the value of Protect's Enhancer slider "Tur
 A newer request replaces the pending switch-off, and shutdown turns the light off.
 Not yet verified end to end from Protect's UI.
 
-## Real detection boxes (`--ai-sidecar`)
+## Real Detection Boxes (`--ai-fanout`)
 
 Push events only say "a person is present", so by default an event uses a centred
 placeholder box and crop. Recent Reolink cameras also send the boxes the app draws,
-inside the headers of the video frames on the Baichuan port (9000). `deploy/ai-sidecar`
-reads them (nodelink-js for transport, our own TLV decoder) and `--ai-sidecar` runs it
-as a subprocess of the proxy, so the standby replica never opens a session.
+inside the headers of the video frames on the Baichuan port (9000). The fan-out
+service (`deploy/ai-fanout/fanout.mjs`; nodelink-js for transport, our own TLV
+decoder) reads them and posts typed boxes to the bridge sink. It is always on:
+boxes start and end events (subject to the confidence/stationary-movement gates),
+and a missing or failing fan-out leaves push-only behaviour unchanged
+(synthetic start after `--ai-push-grace-s` when a sink is configured).
 
 Measured on Reolink doorbells:
 
 - the boxes are on the **main** stream (every frame); the **sub** stream carries only an
-  8-byte counter. `--ai-sidecar-profile` therefore defaults to `main`;
-- the main stream costs about 4.5 Mbit/s, ~125 MiB and ~56 m CPU for the Node process,
-  so by default the stream is **on-demand**: the sidecar polls the proxy's loopback
-  `/state` and opens it only while a detection is in progress (plus a few seconds), then
-  closes it. `--ai-sidecar-always-on` keeps it open and lets boxes start/stop events;
-- in on-demand mode the push channel starts and ends events and the boxes only *enrich*
-  the running event (moving boxes, per-object crops); a missing or failing sidecar leaves
-  push-only behaviour unchanged;
+  8-byte counter. `--ai-fanout-profile` therefore defaults to `main`;
+- the main stream costs about 4.5 Mbit/s, ~125 MiB and ~56 m CPU for the Node process;
 - the box setting in the Reolink app made no difference to which stream carries them.
 
-The image bundles Node and the sidecar (`Dockerfile.vaapi`). `--ai-sink-port` defaults to loopback
-port 8099 when `--ai-sidecar` is used. The E1 Zoom's boxes were not probed, so it does not use the sidecar.
+Two shapes share the one fan-out codebase and sink contract (detection posting
+coalesced to 100 ms for present/changed boxes with a 400 ms empty heartbeat;
+push-grace applies in both):
 
-## Firmware notices
+- **Publisher mode (native/systemd, since 2026-12-16):** standalone
+  `reolink-*-fanout` units hold one Baichuan pull per camera that both
+  publishes the profile's video to MediaMTX (ffmpeg copy publisher) and
+  posts boxes. The bridge passes only `--ai-sink-port`. See
+  PROTOCOL-NOTES §8 for the measured stream formats and publishing proof.
+- **Boxes-only mode (Docker, supervised):** `--ai-fanout` makes the bridge
+  spawn the fan-out as a subprocess of the proxy (so the standby replica
+  never opens a session; sink defaults to loopback 8099). No video is
+  published — there is no relay in the container. Note: the floodlight's
+  boxes-only `additionalHeader` path is the same TLV decoder
+  proven on doorbell/E1 publisher pulls, but the NAS
+  floodlight still wants a live walk-test qualification of boxes-only
+  mode; the fan-out's journal copies-log (`boxedTlv`) makes that check
+  observable.
+
+The image bundles Node and the fan-out (`Dockerfile.vaapi`). The E1 Zoom's boxes
+were not probed, so it does not use a fan-out.
+
+## Firmware Notices
 
 Protect compares the firmware a camera *declares* with the newest version in its own catalog
 for that model's platform and shows "update available" when the camera is behind. A proxy has

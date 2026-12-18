@@ -1,9 +1,9 @@
-# Doorbells, push events and two-way audio
+# Doorbells, Push Events and Two-Way Audio
 
 Everything here is opt-in through flags; without them the proxy behaves exactly
 as before, so a single image serves doorbells and ordinary cameras.
 
-## Push instead of polling
+## Push Instead of Polling
 
 `--reolink-push-ai` and `--reolink-push-button` keep one long-lived connection
 to the camera's Baichuan port (9000) using
@@ -25,7 +25,7 @@ server wedged by frequent polling, so this removes the main source of load.
 - `--reolink-visitor-poll` (button) and `--reolink-ai-host` without
   `--reolink-push-ai` (AI) keep the polling behaviour.
 
-## Presenting as a doorbell
+## Presenting as a Doorbell
 
 Protect decides a camera is a doorbell from the camera's feature flags, which it
 renames on ingest with short keys: `doorbell` -> `isDoorbell`, `speaker` ->
@@ -34,7 +34,7 @@ ignored). `--doorbell` sends `doorbell`; `--speaker` sends `speaker`. Capability
 changes generally need the camera removed and re-adopted with a fresh token;
 the speaker flag was picked up on reconnect.
 
-## A real ring
+## A Real Ring
 
 Protect has no camera-to-NVR "ring" message, and a row written straight to its
 database skips its in-memory pipeline (no notification, no `lastRing`). A real
@@ -50,7 +50,7 @@ returned CSRF token and cookie); an Integration API key is rejected. Use a
 dedicated local Protect user (see below). The proxy looks the camera up by its
 MAC, so nothing is hard-coded.
 
-### The Protect user
+### The Protect User
 
 The account is configuration, not code: the proxy only reads
 `--protect-ring-user` / `--protect-ring-password`, and without them it logs
@@ -70,7 +70,7 @@ is skipped). It should not be an admin. What it needs:
 - Give each deployment its own credentials (for example from a Kubernetes
   secret). The proxy reads them at start, so restart it after rotating them.
 
-## Two-way audio
+## Two-Way Audio
 
 With `--speaker`, Protect sends `ChangeTalkbackSettings` and then pushes the
 talk audio over UDP to the address it has recorded for the camera (`--ip`), so

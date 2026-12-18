@@ -1,0 +1,27 @@
+[Unit]
+Description=Doorbell ffmpeg worker publisher (main)
+After=network-online.target reolink-doorbell-media.service
+Wants=network-online.target reolink-doorbell-media.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=doorbell-bridge
+Group=doorbell-bridge
+EnvironmentFile=/etc/reolink-doorbell-bridge/doorbell.env
+ExecStart=/usr/bin/ffmpeg -nostdin -loglevel warning -y -rtsp_transport tcp -timeout 15000000 -fflags +genpts+discardcorrupt -i "${CAM_RTSP_MAIN_URL}" -c:v copy -c:a aac -ar 16000 -ac 1 -b:a 32k -af aresample=async=1000:min_hard_comp=0.100:first_pts=0 -avoid_negative_ts make_zero -rtsp_transport tcp -f rtsp rtsp://127.0.0.1:18554/doorbell_main
+Restart=always
+RestartSec=2s
+KillMode=control-group
+TimeoutStopSec=5s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryAccounting=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

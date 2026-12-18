@@ -5,7 +5,7 @@ import asyncio
 import logging
 
 from unifi.cams.rtsp import RTSPCam
-from unifi.reolink_isp import ReolinkIsp, plan_changes, scale
+from unifi.reolink_isp import ReolinkIsp, plan_changes, plan_flicker, scale
 
 LOG = logging.getLogger("test")
 
@@ -45,6 +45,28 @@ def test_denoise_mirror_flip():
     assert isp == {"nr3d": 0, "mirroring": 1, "rotation": 0}
 
 
+def test_plan_flicker_mapping():
+    assert plan_flicker("auto", "Other") == "Other"
+    assert plan_flicker("auto", "60HZ") == "60HZ"
+    assert plan_flicker("flick50", "Other") == "50HZ"
+    assert plan_flicker("flick60", "Other") == "60HZ"
+    assert plan_flicker("bogus", "Other") is None
+    # An unusable configured auto value falls back to Other.
+    assert plan_flicker("auto", "nonsense") == "Other"
+
+
+def test_flicker_auto_value_sanitized_on_client():
+    assert (
+        ReolinkIsp("h", "u", "p", LOG, flicker_auto_value="60HZ").flicker_auto_value
+        == "60HZ"
+    )
+    assert (
+        ReolinkIsp("h", "u", "p", LOG, flicker_auto_value="nonsense").flicker_auto_value
+        == "Other"
+    )
+    assert ReolinkIsp("h", "u", "p", LOG).flicker_auto_value == "Other"
+
+
 class FakeCam(ReolinkIsp):
     def __init__(self, isp, fail=False):
         super().__init__("cam", "u", "p", LOG)
@@ -73,10 +95,12 @@ def test_apply_writes_image_and_merged_isp():
     cam = FakeCam({"channel": 0, "hdr": 0, "blc": 128})
     asyncio.run(cam.apply({"brightness": 100, "wdr": 2, "aeMode": "auto"}))
     assert sent(cam, "SetImage")[0]["param"]["Image"] == {"channel": 0, "bright": 255}
+    # aeMode auto maps to the camera's "Other" anti-flicker by default.
     assert sent(cam, "SetIsp")[0]["param"]["Isp"] == {
         "channel": 0,
         "hdr": 1,
         "blc": 128,
+        "antiFlicker": "Other",
     }
 
 
@@ -85,8 +109,23 @@ def test_apply_skips_unchanged_and_irrelevant():
     asyncio.run(cam.apply({"brightness": 50}))
     n = len(cam.calls)
     asyncio.run(cam.apply({"brightness": 50}))
-    asyncio.run(cam.apply({"aeMode": "auto"}))
+    asyncio.run(cam.apply({"someIrrelevantKey": 1}))
     assert len(cam.calls) == n
+
+
+def test_apply_writes_anti_flicker():
+    cam = FakeCam({"channel": 0, "antiFlicker": "60HZ"})
+    asyncio.run(cam.apply({"aeMode": "flick50"}))
+    assert sent(cam, "SetIsp")[0]["param"]["Isp"]["antiFlicker"] == "50HZ"
+    # Unchanged aeMode is not rewritten.
+    n = len(cam.calls)
+    asyncio.run(cam.apply({"aeMode": "flick50"}))
+    assert len(cam.calls) == n
+
+
+def test_get_anti_flicker():
+    assert asyncio.run(FakeCam({"antiFlicker": "60HZ"}).get_anti_flicker()) == "60HZ"
+    assert asyncio.run(FakeCam({}).get_anti_flicker()) is None
 
 
 def test_failed_write_is_retried_next_time():
@@ -212,3 +251,91 @@ def test_ptz_flag_sets_the_feature_keys():
         flags = asyncio.run(UnifiCamBase.get_feature_flags(c))
         assert flags["isPtz"] is ptz
         assert ("ptz" in flags) is ptz
+
+
+def _flicker_cam(fake):
+    c = RTSPCam.__new__(RTSPCam)
+    c.args = argparse.Namespace(
+        reolink_isp=True,
+        reolink_ai_host="cam",
+        reolink_ai_user="u",
+        reolink_ai_password="p",
+        name="Cam",
+    )
+    c.logger = LOG
+    c._isp = fake
+    c._isp_state = {}
+    return c
+
+
+async def _push(c, options):
+    await c.change_video_settings(options)
+    await c._isp_task
+
+
+def test_first_auto_push_adopts_camera_flicker_without_writing():
+    # Adoption default: Protect's aeMode=auto on the first push of a run
+    # must not overwrite the camera (which may sit at 60HZ).
+    fake = FakeCam({"channel": 0, "antiFlicker": "60HZ"})
+    c = _flicker_cam(fake)
+    asyncio.run(_push(c, {"aeMode": "auto", "brightness": 50}))
+    assert all(
+        "antiFlicker" not in call["param"].get("Isp", {})
+        for call in fake.calls
+        for call in call
+        if call["cmd"] == "SetIsp"
+    )
+    assert c._flicker_known == "auto"
+    assert c._flicker_applied == "auto"  # adopted-as-is marker (no poll rewrite)
+
+
+def test_explicit_auto_after_adopt_writes_other():
+    fake = FakeCam({"channel": 0, "antiFlicker": "60HZ"})
+    c = _flicker_cam(fake)
+    asyncio.run(_push(c, {"aeMode": "auto"}))
+    asyncio.run(_push(c, {"aeMode": "auto"}))
+    flicker_writes = [
+        call["param"]["Isp"]["antiFlicker"]
+        for call in fake.calls
+        for call in call
+        if call["cmd"] == "SetIsp" and "antiFlicker" in call["param"].get("Isp", {})
+    ]
+    assert flicker_writes == ["Other"]
+    assert c._flicker_applied == "auto"
+
+
+def test_first_push_flick60_writes_immediately():
+    fake = FakeCam({"channel": 0, "antiFlicker": "50HZ"})
+    c = _flicker_cam(fake)
+    asyncio.run(_push(c, {"aeMode": "flick60"}))
+    assert sent(fake, "SetIsp")[0]["param"]["Isp"]["antiFlicker"] == "60HZ"
+    assert c._flicker_known == "flick60"
+    assert c._flicker_applied == "flick60"
+
+
+def test_reconnect_reset_readopts_flicker():
+    # After a websocket reconnect the same instance is reused; the
+    # adoption state must reset so aeMode=auto adopts again instead of
+    # overwriting the camera with Other.
+    fake = FakeCam({"channel": 0, "antiFlicker": "60HZ"})
+    c = _flicker_cam(fake)
+    asyncio.run(_push(c, {"aeMode": "auto"}))
+    asyncio.run(_push(c, {"aeMode": "auto"}))  # explicit: writes Other
+    assert sent(fake, "SetIsp")[0]["param"]["Isp"]["antiFlicker"] == "Other"
+    fake.calls.clear()
+    c._reset_settings_sync_state()
+    asyncio.run(_push(c, {"aeMode": "auto"}))  # adopted again: no write
+    assert sent(fake, "SetIsp") == []
+    assert c._flicker_known == "auto"
+    assert c._flicker_applied == "auto"
+
+
+def test_apply_isp_without_aemode_keeps_flicker_applied():
+    # A brightness-only push must not regress _flicker_applied to the
+    # client's stale _applied value (e.g. after a poll patch-back).
+    fake = FakeCam({"channel": 0})
+    fake._applied["aeMode"] = "flick60"
+    c = _flicker_cam(fake)
+    c._flicker_applied = "flick50"
+    asyncio.run(c._apply_isp(fake, {"brightness": 50}))
+    assert c._flicker_applied == "flick50"

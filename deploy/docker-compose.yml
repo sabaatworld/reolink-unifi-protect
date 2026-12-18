@@ -12,14 +12,14 @@
 # any of them means: remove camera in Protect UI -> fresh token into .env
 # (tokens live ~60 min) -> docker compose up -d --force-recreate.
 #
-# Build + run on the NAS (that is where the camera network is):
-#   docker compose up -d --build
+# Pull + run on the NAS (that is where the camera network is):
+#   docker compose pull && docker compose up -d
+# IMAGE_REF (see .env.example) selects the image tag or digest;
+# developers can instead build locally by layering the override:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 services:
   reolink-floodlight-proxy:
-    build:
-      context: ..
-      dockerfile: Dockerfile.vaapi
-    image: unifi-cam-proxy:vaapi
+    image: ${IMAGE_REF:-ghcr.io/sabaatworld/reolink-unifi-protect:1.0}
     container_name: reolink-floodlight-proxy
     restart: unless-stopped
     # iGPU for the lo-channel h265 transcode (Protect expects EVERY
@@ -102,13 +102,20 @@ services:
       - "${CAM_USER}"
       - --reolink-ai-password
       - "${CAM_PASS}"
-      # Real detection boxes arrive here from the ai-sidecar; the
-      # GetAiState poller above stands down while reports are fresh.
-      - --ai-sink-port
-      - "7999"
+      # The AI fan-out is bundled in this image and run by the bridge
+      # itself in boxes-only mode (supervised, loopback sink on the
+      # default port 8099): it decodes the camera's boxes off the
+      # Baichuan stream without publishing video (no relay here).
+      # Profile sub matches this camera's verified mode: boxes on the
+      # sub stream, events starting with real boxes.
+      - --ai-fanout
+      - --ai-fanout-profile
+      - "sub"
       - --ai-min-confidence
       - "0.75"
-      # With the sidecar's LABEL_REMAP in place the animal label is real
+      # LABEL_REMAP=animal=person is inherited by the supervised
+      # fan-out from this container's environment when set (it is NOT
+      # set by this compose file): with it, the animal label is real
       # animals again (plus the low-confidence 30-40% scenery flicker
       # that used to arrive as person) — 0.8 passes actual dogs while
       # still burying the flicker.
@@ -145,25 +152,6 @@ services:
       - --lo-fps
       - "30"
 
-  # Decodes the camera's own AI detection rectangles (person/vehicle/
-  # animal, the same boxes the Reolink app draws) off the Baichuan
-  # protocol via nodelink-js, and streams them to the proxy so Protect
-  # shows moving, accurately-placed detection boxes.
-  reolink-ai-sidecar:
-    build: ./ai-sidecar
-    container_name: reolink-ai-sidecar
-    restart: unless-stopped
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-    depends_on:
-      - reolink-floodlight-proxy
-    environment:
-      - CAM_IP=${CAM_IP}
-      - CAM_USER=${CAM_USER}
-      - CAM_PASS=${CAM_PASS}
-      - SINK_URL=http://reolink-floodlight-proxy:7999/detections
-      # LABEL_REMAP no longer needed: the sidecar now decodes all
-      # per-class wrapper copies itself and labels by confidence.
+  # No separate fan-out service: the image bundles the Node AI fan-out
+  # (deploy/ai-fanout/fanout.mjs) and the bridge spawns + supervises
+  # it in boxes-only mode in this same container via --ai-fanout above.

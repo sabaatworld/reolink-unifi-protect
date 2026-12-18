@@ -1,0 +1,33 @@
+[Unit]
+Description=Doorbell Baichuan boxes-only fan-out (rollback; no video publishing)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=doorbell-bridge
+Group=doorbell-bridge
+EnvironmentFile=/etc/reolink-doorbell-bridge/doorbell.env
+Environment="PROFILE=main"
+Environment="SINK_URL=http://127.0.0.1:18099/detections"
+Environment="AI_POST_FAST_MS=100"
+Environment="AI_POST_HEARTBEAT_MS=400"
+Environment="PATH=/opt/reolink-doorbell-bridge/node/bin:/opt/reolink-doorbell-bridge/current/venv/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/opt/reolink-doorbell-bridge/node/bin/node /opt/reolink-doorbell-bridge/current/deploy/ai-fanout/fanout.mjs
+Restart=always
+RestartSec=2s
+KillMode=control-group
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=384M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

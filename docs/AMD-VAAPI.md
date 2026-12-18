@@ -1,4 +1,4 @@
-# AMD GPU encoding with VA-API
+# AMD GPU Encoding with VA-API
 
 `--hw-backend vaapi` selects the Mesa VA-API backend for AMD GPUs on Linux.
 Enable encoding separately with `--hw-transcode` or `--lo-h265-transcode`.
@@ -9,7 +9,7 @@ This branch starts from main with the fixes from PRs #1–#3. It does not includ
 the pending HTTP, Debian runtime, or lower-stream scaling/audio options from
 PRs #4–#6.
 
-## Hardware and image
+## Hardware and Image
 
 The development host is a Beelink SER5 with an AMD Ryzen 7 5825U, PCI device
 `1002:15e7` (Barcelo). SER5 variants differ; inspect the device instead of
@@ -26,7 +26,7 @@ The Node build stage uses `node:22-bookworm-slim` so its executable remains
 compatible with the Ubuntu 24.04 runtime's glibc. This does not change the
 runtime to Debian or bring in PR #5's FFmpeg upgrade.
 
-## High stream: H.264 encoding
+## High Stream: H.264 Encoding
 
 Append these flags after the `rtsp` subcommand and the existing source options:
 
@@ -55,7 +55,7 @@ FFmpeg 6.1's hardware-frame pools on the ten-vCPU test worker; limiting the
 decoder threads passed the same sustained workload. This keeps decoding on
 the GPU. See the [FFmpeg frame-pool discussion](https://ffmpeg.org/pipermail/ffmpeg-devel/2024-February/322169.html).
 
-## Lower streams: H.265 encoding
+## Lower Streams: H.265 Encoding
 
 To encode video2/video3 using the AMD GPU, add:
 
@@ -75,7 +75,7 @@ These options do not consolidate RTSP sessions or provide the pending
 channels must share one upstream connection to a camera. Enabling H.265 still
 requires a compatible Protect camera identity/capability configuration.
 
-## Kubernetes device access
+## Kubernetes Device Access
 
 Expose a render device and allow the container user to open it. A standalone
 validation pod can use the AMD device plugin:
@@ -124,10 +124,10 @@ non-root container needs the node's render-group GID in its supplemental
 groups. Select a GPU-capable node; a device path alone does not establish codec
 support. These are configuration examples, not a deployment change.
 
-## Validation without a camera
+## Validation Without a Camera
 
 The Container check workflow builds the image without publishing it and checks
-Python imports, Node and sidecar loading, the Mesa driver file, and FFmpeg's
+Python imports, Node and fan-out loading, the Mesa driver file, and FFmpeg's
 VA-API encoders. This checks userspace, not physical GPU access.
 
 On a GPU-enabled Linux container, run:
@@ -147,10 +147,10 @@ of every camera resolution.
 Physical-camera/Protect integration and a staged rollout remain separate from
 these checks. Keep the currently deployed image available for rollback.
 
-### Development validation (2026-10-24)
+### Development Validation (2026-10-24)
 
 - 170 Python tests and the repository's pre-commit checks passed.
-- The amd64 runtime image built and passed Python, Node/sidecar, Mesa-file and
+- The amd64 runtime image built and passed Python, Node/fan-out, Mesa-file and
   FFmpeg encoder checks in CI.
 - Synthetic hardware tests passed on the SER5's Ryzen 7 5825U using Ubuntu
   24.04, FFmpeg 6.1.1 and Mesa 25.2.8. Both H.264 and HEVC inputs produced
@@ -165,7 +165,7 @@ these checks. Keep the currently deployed image available for rollback.
 References: [FFmpeg VA-API encoders](https://ffmpeg.org/ffmpeg-codecs.html#VAAPI-encoders),
 [Debian Mesa driver files](https://packages.debian.org/trixie/amd64/mesa-va-drivers/filelist).
 
-### Shared-device validation (2026-10-25)
+### Shared-Device Validation (2026-10-25)
 
 - Four unprivileged video pods ran concurrently on each of three SER5 workers;
   all twelve H.264 output files decoded successfully. Compute allocations also

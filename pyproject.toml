@@ -8,6 +8,7 @@ name = "unifi-cam-proxy"
 description = "Enable non-Ubiquiti cameras to work with Unifi NVR"
 requires-python = ">=3.12.4"
 authors = [
+    { name = "Sabaat Ahmad", email = "sabaatworld@gmail.com" },
     { name = "Keshav Varma", email = "keshavdv@gmail.com" },
     { name = "Wouter Steegers", email = "wouter@steegers.io" },
 ]
@@ -25,9 +26,10 @@ keywords = [
 
 
 [project.urls]
-"Homepage" = "https://github.com/woutersteegers/reolink-unifi-protect"
-"Bug Tracker" = "https://github.com/woutersteegers/reolink-unifi-protect/issues"
-"Source Code" = "https://github.com/woutersteegers/reolink-unifi-protect"
+"Homepage" = "https://github.com/sabaatworld/reolink-unifi-protect"
+"Bug Tracker" = "https://github.com/sabaatworld/reolink-unifi-protect/issues"
+"Source Code" = "https://github.com/sabaatworld/reolink-unifi-protect"
+"Parent" = "https://github.com/woutersteegers/reolink-unifi-protect"
 "Upstream" = "https://github.com/keshavdv/unifi-cam-proxy"
 
 

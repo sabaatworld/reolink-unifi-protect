@@ -250,11 +250,38 @@ def test_marker_wall_clock_matches_the_trailer_of_its_tag(monkeypatch):
     pairs = markers_with_their_tag(read_stream(out))
     assert len(pairs) == 3
     for marker, tag in pairs:
-        assert amf_number(marker["payload"], "streamClock") == tag["timestamp"]
+        # streamClock must share the 16-byte trailer timeline (not raw media
+        # timestamp): Protect derives each frame's wall-clock from
+        # wallClock + (trailer_ms - streamClock), so any offset between them
+        # shifts recorded/live video in time relative to EventSmartDetect.
+        assert amf_number(marker["payload"], "streamClock") == pytest.approx(
+            tag["seconds"] * 1000, abs=1.0
+        )
         wall = amf_number(marker["payload"], "wallClock") / 1000
         # Same instant as the trailer Protect stores for that frame (trailers
         # are whole ticks of an 11025 Hz clock, hence the tolerance).
         assert wall - START == pytest.approx(tag["seconds"], abs=0.0002)
+
+
+def test_marker_stream_clock_matches_trailer_after_gop_burst(monkeypatch):
+    # MediaMTX bursts ~2 s of buffered GOP in a few ms on RTSP connect,
+    # driving TrailerClock's offset to ~-2 s. streamClock must still match
+    # the trailer clock so Protect does not stamp frames 2 s in the past.
+    tags = audio_tags(250)  # 8 s of 32 ms frames
+    # First 64 frames (~2.048 s) arrive in 10 ms; the rest arrive in real time.
+    arrivals = [0.001 + i * 0.00015 for i in range(64)]
+    base = arrivals[-1]
+    arrivals += [base + (i - 63) * AUDIO_STEP for i in range(64, 250)]
+    out = run_main(monkeypatch, tags, [START] + [START + a for a in arrivals])
+
+    pairs = markers_with_their_tag(read_stream(out))
+    assert len(pairs) >= 1
+    for marker, tag in pairs:
+        sc = amf_number(marker["payload"], "streamClock")
+        trailer_ms = tag["seconds"] * 1000
+        assert sc == pytest.approx(trailer_ms, abs=1.0)
+        # Raw media timestamp is ~2 s ahead of trailer_ms after the burst.
+        assert tag["timestamp"] - trailer_ms > 1500
 
 
 def test_marker_mapping_does_not_move_with_bursts(monkeypatch):

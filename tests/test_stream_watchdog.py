@@ -101,7 +101,7 @@ def cam(cert, monkeypatch):
 
 def arm(cam, idx="video1", rc=None, bytes_out=1000):
     cam._ffmpeg_handles[idx] = FakeHandle(rc=rc)
-    cam._stream_meta[idx] = ("streamName", ("10.0.0.1", 7550))
+    cam._stream_meta[idx] = ("streamName", ("192.0.2.1", 7550))
     cam._output = {idx: bytes_out}
     return idx
 
@@ -167,7 +167,7 @@ def test_real_stop_kills_group_and_forgets_stream(cert, monkeypatch):
     cam = RTSPCam(args, logging.getLogger("test"))
     h = FakeHandle(pid=4242)
     cam._ffmpeg_handles["video1"] = h
-    cam._stream_meta["video1"] = ("s", ("10.0.0.1", 7550))
+    cam._stream_meta["video1"] = ("s", ("192.0.2.1", 7550))
 
     killed_groups = []
     monkeypatch.setattr(os, "getpgid", lambda pid: pid)

@@ -145,6 +145,6 @@ def test_close_cancels_pending_snapshot_requests():
 def test_redacts_the_query_string_password_too():
     # fetch_to_file logs the exception text, which can include the URL.
     assert "secret" not in RTSPCam.redact_secrets(
-        "https://192.168.30.36/cgi-bin/api.cgi?cmd=Snap&user=admin&password=secret"
+        "https://192.0.2.36/cgi-bin/api.cgi?cmd=Snap&user=admin&password=secret"
     )
     assert "secret" not in RTSPCam.redact_secrets("rtsp://admin:secret@cam/x")

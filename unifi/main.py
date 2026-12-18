@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 from shutil import which
@@ -48,13 +49,17 @@ def parse_args():
         help="Client certificate path",
     )
     parser.add_argument(
-        "--token", "-t", required=False, default=None, help="Adoption token"
+        "--token",
+        "-t",
+        required=False,
+        default=os.environ.get("UNIFI_CAM_PROXY_TOKEN"),
+        help="Adoption token (or UNIFI_CAM_PROXY_TOKEN environment variable)",
     )
     parser.add_argument("--mac", "-m", default="AABBCCDDEEFF", help="MAC address")
     parser.add_argument(
         "--ip",
         "-i",
-        default="192.168.1.10",
+        default="192.0.2.10",
         help="IP address of camera (only used to display in UI)",
     )
     parser.add_argument(
@@ -138,7 +143,15 @@ def parse_args():
     for name, impl in CAMS.items():
         subparser = sp.add_parser(name)
         impl.add_parser(subparser)
-    return parser.parse_args()
+    args = parser.parse_args()
+    # Capture secrets once, then keep them out of ffmpeg/Node child environments.
+    for name in (
+        "UNIFI_CAM_PROXY_TOKEN",
+        "REOLINK_AI_PASSWORD",
+        "PROTECT_RING_PASSWORD",
+    ):
+        os.environ.pop(name, None)
+    return args
 
 
 async def generate_token(args, logger):

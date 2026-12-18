@@ -28,7 +28,7 @@ class Core(object):
 
     def _headers(self) -> dict:
         # Protect stores MACs as 12 uppercase hex digits, and ds looks the camera up by
-        # exactly this header ("Camera 02:4A:... not found" with colons).
+        # exactly this header ("Camera <camera-mac>:... not found" with colons).
         headers = {"camera-mac": self.mac.replace(":", "").upper()}
         if getattr(self.args, "sysid", None):
             # Real cameras also identify on the WSS handshake. camera-model
@@ -63,7 +63,7 @@ class Core(object):
             nonlocal has_connected
             self.logger.info(
                 "Creating ws connection to"
-                f" wss://{self.host}:7442/camera/1.0/ws?token={self.token[:4]}…"
+                f" wss://{self.host}:7442/camera/1.0/ws (adoption token omitted)"
             )
             try:
                 # Rebuilt per attempt: camera-firmware must follow a
@@ -78,8 +78,7 @@ class Core(object):
             except websockets.exceptions.InvalidStatusCode as e:
                 if e.status_code == 403:
                     self.logger.error(
-                        f"The token '{self.token}'"
-                        " is invalid. Please generate a new one and try again."
+                        "The adoption token is invalid. Please generate a new one and try again."
                     )
                 # Hitting rate-limiting
                 elif e.status_code == 429:
@@ -90,6 +89,12 @@ class Core(object):
                 return True
             except ConnectionRefusedError:
                 self.logger.info(f"Connection to {self.host} refused.")
+                return True
+            except OSError as e:
+                # Boot race: routes may not be installed yet when the unit
+                # starts ("Network is unreachable", Errno 101). Retry in
+                # process instead of dying and waiting for systemd.
+                self.logger.info(f"Connection to {self.host} failed: {e}")
                 return True
 
             tasks = [

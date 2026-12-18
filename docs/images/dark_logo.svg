@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="256" viewBox="0 0 1180 256" role="img" aria-labelledby="logo-title logo-desc">
+  <title id="logo-title">Reolink to UniFi Protect Bridge</title>
+  <desc id="logo-desc">Cobalt Shield camera lens icon beside the Reolink to UniFi Protect wordmark.</desc>
+  <svg x="0" y="0" width="256" height="256" viewBox="0 0 256 256">
+    <path d="M122 20 Q128 17 134 20 L209 49 Q216 52 216 60 V122 C216 177 180 216 134 236 Q128 239 122 236 C76 216 40 177 40 122 V60 Q40 52 47 49 Z" fill="#006FFF"/>
+    <path d="M123 34 Q128 32 133 34 L198 59 Q203 61 203 67 V121 C203 169 172 203 133 221 Q128 223 123 221 C84 203 53 169 53 121 V67 Q53 61 58 59 Z" fill="#0F1E36"/>
+    <g fill="none" stroke="#22D3EE" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M76 96 V76 H96"/>
+      <path d="M160 76 H180 V96"/>
+      <path d="M76 154 V174 H96"/>
+      <path d="M160 174 H180 V154"/>
+    </g>
+    <circle cx="128" cy="125" r="44" fill="#006FFF"/>
+    <circle cx="128" cy="125" r="32" fill="#0F1E36"/>
+    <circle cx="128" cy="125" r="21" fill="none" stroke="#22D3EE" stroke-width="6"/>
+    <circle cx="128" cy="125" r="10" fill="#006FFF"/>
+    <circle cx="118" cy="115" r="5" fill="#E0F7FF"/>
+    <circle cx="137" cy="134" r="2.5" fill="#22D3EE"/>
+    <circle cx="196" cy="54" r="16" fill="#0F1E36"/>
+    <circle cx="196" cy="54" r="10.5" fill="#F59E0B"/>
+  </svg>
+  <text x="276" y="138" fill="#F0F6FC" font-family="Verdana, DejaVu Sans, sans-serif" font-size="68" font-weight="700" letter-spacing="-2">Reolink <tspan fill="#22D3EE">→</tspan> UniFi Protect</text>
+  <text x="280" y="190" fill="#9EC5E8" font-family="Verdana, DejaVu Sans, sans-serif" font-size="32">Native Camera Bridge</text>
+</svg>

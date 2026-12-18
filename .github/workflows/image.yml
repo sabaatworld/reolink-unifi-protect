@@ -1,35 +1,91 @@
 name: Image
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*.*.*"
 
   workflow_dispatch:
 
 env:
-  IMAGE: ghcr.io/${{ github.repository_owner }}/reolink-unifi-proxy
+  IMAGE: ghcr.io/${{ github.repository_owner }}/reolink-unifi-protect
 
 jobs:
+  # Publishing is gated on the same lint/test suite and container
+  # checks that run on PRs: the build job below needs both reusable
+  # workflows, so no image is pushed from a failing commit.
+  ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  container-check:
+    uses: ./.github/workflows/container-check.yml
+    permissions:
+      contents: read
+
   build:
+    needs: [ci, container-check]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      is_release: ${{ steps.compute.outputs.is_release }}
+      app_version: ${{ steps.compute.outputs.app_version }}
 
     steps:
     - uses: actions/checkout@v4
-
-    - name: Image tags and labels
-      id: meta
-      uses: docker/metadata-action@v5
       with:
-        images: ${{ env.IMAGE }}
-        tags: |
-          type=semver,pattern={{version}}
-          type=sha,format=short
-        labels: |
-          org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+        fetch-depth: 0
+        fetch-tags: true
+
+    - name: Compute image tags and app version
+      id: compute
+      shell: bash
+      run: |
+        set -euo pipefail
+        short="$(git rev-parse --short=7 HEAD)"
+        if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+          if ! printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "ref $GITHUB_REF_NAME is not a strict vMAJOR.MINOR.PATCH tag" >&2
+            exit 1
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          IFS=. read -r major minor _patch <<< "$version"
+          app_version="$version"
+          is_release="true"
+          image_tags=(
+            "${IMAGE}:${version}"
+            "${IMAGE}:${major}.${minor}"
+            "${IMAGE}:${major}"
+            "${IMAGE}:latest"
+          )
+        else
+          base_tag="$(git tag --list 'v*.*.*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          if [ -n "$base_tag" ]; then
+            count="$(git rev-list --count "${base_tag}..HEAD")"
+            app_version="${base_tag#v}+${count}.g${short}"
+          else
+            count="$(git rev-list --count HEAD)"
+            app_version="0.0.0+${count}.g${short}"
+          fi
+          is_release="false"
+          image_tags=(
+            "${IMAGE}:edge"
+            "${IMAGE}:sha-${short}"
+          )
+        fi
+        {
+          echo "tags<<EOF"
+          printf '%s\n' "${image_tags[@]}"
+          echo "EOF"
+          echo "app_version=${app_version}"
+          echo "is_release=${is_release}"
+        } >> "$GITHUB_OUTPUT"
 
     - uses: docker/setup-buildx-action@v3
 
@@ -40,13 +96,64 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
 
     - name: Build and push
+      id: build
       uses: docker/build-push-action@v6
       with:
         context: .
         file: Dockerfile.vaapi
         platforms: linux/amd64
         push: true
-        tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
+        tags: ${{ steps.compute.outputs.tags }}
+        build-args: |
+          APP_VERSION=${{ steps.compute.outputs.app_version }}
+        labels: |
+          org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
         cache-from: type=gha
         cache-to: type=gha,mode=max
+
+  release:
+    needs: build
+    if: needs.build.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Create or update the GitHub Release from CHANGELOG.md
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        DIGEST: ${{ needs.build.outputs.digest }}
+        APP_VERSION: ${{ needs.build.outputs.app_version }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 scripts/extract_changelog.py "$APP_VERSION" > /tmp/notes.md
+        {
+          echo ""
+          echo "---"
+          echo ""
+          echo "Docker (from GHCR):"
+          echo ""
+          echo '```bash'
+          echo "docker pull ${IMAGE}:${APP_VERSION}"
+          echo "docker pull ${IMAGE}:latest"
+          echo "docker pull ${IMAGE}:${APP_VERSION%.*}"
+          echo "docker pull ${IMAGE}:${APP_VERSION%%.*}"
+          echo '```'
+          echo ""
+          echo "Start with the attached \`docker-compose.yml\` and \`.env.example\`;"
+          echo "no clone or local build needed."
+          echo ""
+          echo "Image digest: \`${DIGEST}\`"
+        } >> /tmp/notes.md
+        if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file /tmp/notes.md
+        else
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file /tmp/notes.md
+        fi
+        gh release upload "$GITHUB_REF_NAME" deploy/docker-compose.yml deploy/.env.example --repo "$GITHUB_REPOSITORY" --clobber

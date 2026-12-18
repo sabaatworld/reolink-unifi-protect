@@ -5,8 +5,8 @@ ffmpeg >= 6.1 muxes HEVC into FLV as Enhanced-RTMP extended video tags
 not parse those: real UniFi cameras carry HEVC as legacy-shaped video
 tags under FLV codec id 8 — config as a frame-type-6 tag holding the
 decoder configuration, frames as key/inter tags with 4-byte
-length-prefixed NALs. Format measured against a real G5 PTZ and proven
-to record on Protect 7.1.77 by rjmotion/finch + pyunifiwire; this filter
+length-prefixed NALs. Format measured against a real UniFi camera and proven
+to record on Protect by rjmotion/finch + pyunifiwire; this filter
 mirrors finch's writer exactly.
 
 Video bytes are passed through untouched (no decode/encode) — only tag
@@ -92,7 +92,7 @@ def _hvcc_parameter_sets(record: bytes):
 def _build_config(sets) -> bytes:
     # Real-camera config shape: byte0=0x68, byte1=1, then bare 2-byte
     # length-prefixed VPS/SPS/PPS, no composition field (pyunifiwire
-    # hevc.parameter_sets, measured on a real UVC). An hvcC record here
+    # hevc.parameter_sets, measured on a real UniFi camera). An hvcC record here
     # makes Protect sniff the codec as VUNK.
     out = bytearray([(FRAME_SEQUENCE_HEADER << 4) | CODEC_H265, 1])
     for unit in sets:

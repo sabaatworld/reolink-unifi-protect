@@ -86,3 +86,128 @@ def test_network_guard_blocks_real_upload_targets(tmp_path):
 
     with pytest.raises(AssertionError, match="192.0.2.156"):
         asyncio.run(scenario())
+
+
+def _make_motion_cam(snapshot_path: Path, delay_s: float) -> RTSPCam:
+    import time as _time
+
+    c = make_cam(snapshot_path)
+    c._motion_event_ts = None
+    c._motion_event_id = 1
+    c._motion_object_type = None
+    c._motion_snapshot = None
+    c._motion_snapshot_file = None
+    c._smart_snapshots = []
+    c._init_time = _time.time()
+    c._msg_id = 0
+    c._sent = []
+
+    async def fake_send(msg):
+        c._sent.append(msg)
+
+    async def slow_snapshot():
+        await asyncio.sleep(delay_s)
+        snapshot_path.write_bytes(b"\xff\xd8\xff\xd9")
+        return snapshot_path
+
+    c.send = fake_send
+    c.get_snapshot = slow_snapshot
+    return c
+
+
+def test_trigger_motion_start_does_not_block_on_slow_snapshot(tmp_path):
+    # A slow camera HTTP snapshot (~850 ms on real Reolink cameras) must not
+    # stall trigger_motion_start and delay the next AI box update.
+    import time as _time
+
+    from unifi.cams.base import SmartDetectObjectType
+
+    path = tmp_path / "snap.jpg"
+    cam = _make_motion_cam(path, delay_s=0.4)
+
+    async def scenario():
+        t0 = _time.monotonic()
+        await cam.trigger_motion_start(SmartDetectObjectType.PERSON)
+        elapsed = _time.monotonic() - t0
+        assert elapsed < 0.15, f"trigger_motion_start blocked for {elapsed:.3f}s"
+        # Snapshot finishes in the background and populates _motion_snapshot.
+        await asyncio.sleep(0.5)
+        assert cam._motion_snapshot is not None
+        assert cam._motion_snapshot.exists()
+        await cam.trigger_motion_stop()
+        cam._remove_scratch_files()
+
+    asyncio.run(scenario())
+
+
+def test_trigger_motion_stop_waits_briefly_for_inflight_snapshot(tmp_path):
+    # For a very short event that stops while the start snapshot is still in
+    # flight, trigger_motion_stop waits briefly so motionsnap.jpg is ready.
+    from unifi.cams.base import SmartDetectObjectType
+
+    path = tmp_path / "snap.jpg"
+    cam = _make_motion_cam(path, delay_s=0.15)
+
+    async def scenario():
+        await cam.trigger_motion_start(SmartDetectObjectType.PERSON)
+        assert cam._motion_snapshot is None
+        await cam.trigger_motion_stop()
+        assert cam._motion_snapshot is not None
+        assert cam._motion_snapshot.exists()
+
+    asyncio.run(scenario())
+
+
+def test_trigger_motion_stop_propagates_caller_cancellation(tmp_path):
+    from unifi.cams.base import SmartDetectObjectType
+
+    path = tmp_path / "snap.jpg"
+    cam = _make_motion_cam(path, delay_s=0.5)
+
+    async def scenario():
+        await cam.trigger_motion_start(SmartDetectObjectType.PERSON)
+        stop_task = asyncio.create_task(cam.trigger_motion_stop())
+        await asyncio.sleep(0.05)
+        stop_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stop_task
+        # Caller cancellation must not have sent a leave or bumped event_id.
+        assert len(cam._sent) == 1
+        assert cam._motion_event_id == 1
+        cam._remove_scratch_files()
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_trigger_motion_stop_sends_single_leave(tmp_path):
+    from unifi.cams.base import SmartDetectObjectType
+
+    path = tmp_path / "snap.jpg"
+    cam = _make_motion_cam(path, delay_s=0.15)
+
+    async def scenario():
+        await cam.trigger_motion_start(SmartDetectObjectType.PERSON)
+        await asyncio.gather(cam.trigger_motion_stop(), cam.trigger_motion_stop())
+        assert len(cam._sent) == 2  # one enter + one leave
+        assert cam._motion_event_id == 2
+        cam._remove_scratch_files()
+
+    asyncio.run(scenario())
+
+
+def test_remove_scratch_files_cancels_inflight_motion_snapshot(tmp_path):
+    from unifi.cams.base import SmartDetectObjectType
+
+    path = tmp_path / "snap.jpg"
+    cam = _make_motion_cam(path, delay_s=0.5)
+
+    async def scenario():
+        await cam.trigger_motion_start(SmartDetectObjectType.PERSON)
+        task = cam._motion_snapshot_task
+        assert task is not None and not task.done()
+        cam._remove_scratch_files()
+        await asyncio.sleep(0.02)
+        assert task.cancelled() or task.done()
+        assert cam._motion_snapshot is None
+
+    asyncio.run(scenario())
