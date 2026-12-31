@@ -74,6 +74,9 @@ built the groundwork are credited in [Credits](#credits).
   copy drop), ~1–2 s live-view startup, a 15 s stream silence watchdog
   (checked every 5 s) for fast stall recovery, and snapshots fetched
   without burning an extra RTSP session.
+- **Low-latency live view with sound** — `--opus-audio` sends an Opus
+  track beside AAC the way UniFi cameras do, so Protect's web viewer plays
+  the camera over WebRTC instead of buffered video.
 - **Deployment that survives restarts** — Docker reference deployment,
   plus the production native/systemd deployment (below): per-camera
   instances, supervised workers and fan-out units with in-session

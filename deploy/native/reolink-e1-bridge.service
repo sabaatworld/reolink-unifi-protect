@@ -27,7 +27,7 @@ ExecStart=/opt/reolink-e1-bridge/current/venv/bin/unifi-cam-proxy \
  --reolink-scheme http --ptz --ptz-home-guard --ptz-zoom-steps 27 --ptz-zoom-ratio 5 --ptz-range-pan 0,7240 --ptz-range-tilt 0,945 --ptz-pan-travel-deg 355 --ptz-tilt-travel-deg 50 --spotlight --speaker --talkback-bridge \
  --ptz-tracking-timeout-steps 10,20,30,60 --ptz-tracking-animal-mode link-person \
  --ptz-auto-track-vehicle --ptz-move-max-speed 18 --ptz-zoom-speed-far 14 --ptz-zoom-speed-near 8 --flicker-auto-value Other \
- --reolink-push-ai --reolink-snapshot --reolink-isp --reolink-reboot \
+ --reolink-push-ai --reolink-snapshot --reolink-isp --reolink-reboot --opus-audio \
  --protect-ring-user=${PROTECT_RING_USER} \
  --ai-classes person,vehicle,animal --ai-min-confidence 0.75 --ai-min-movement 10 \
  --ai-movement-box-ratio 0.25 \

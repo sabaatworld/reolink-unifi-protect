@@ -30,8 +30,11 @@ Every option of the `rtsp` source, generated from the argument parser. **New** m
 | `--lo-scale` | off | **New** | Scale lower hardware-transcoded channels with Intel QSV or VA-API. Requires `--lo-h265-transcode`; a shared relay provides one upstream connection. |
 | `--lo-audio-args` | backend default | **New** | Audio override for lower H.265 transcodes only; QSV defaults to copy, VA-API to AAC 16k mono. See runtime migration guide for FFmpeg 7. |
 | `--vaapi-driver` | auto | **New** | Optional libva driver override, e.g. `iHD` or `radeonsi`; does not enable encoding. |
+| `--opus-audio` | off | **New** | Send an Opus track beside AAC on every channel and advertise it, so Protect's web viewer uses its low-latency WebRTC player. The AAC audio, and so what is recorded, is the same; live sound takes the same audio filter and track. Needs an ffmpeg with libopus; ignored with a warning under `--no-audio` or `-an`. |
 | `--no-audio` | off | **New** | Send video only on every channel (for cameras whose audio timestamps stall the FLV muxer) |
 | `--source`, `-s` |  |  | Source(s) for up to three streams in order of descending quality |
+| `--offline-timeout` | `30.0` | **New** | Seconds upstream camera sources must remain continuously unreachable before closing the Protect WSS connection so Protect marks the camera Offline (`0` disables) |
+| `--offline-poll-interval` | `5.0` | **New** | Seconds between upstream camera health probes when streams are idle/stalled or while waiting for an offline camera to recover |
 | `--http-api` | `0` |  | Specify a port number to enable the HTTP API (default: disabled) |
 | `--snapshot-url`, `-i` |  |  | HTTP endpoint to fetch snapshot image from |
 

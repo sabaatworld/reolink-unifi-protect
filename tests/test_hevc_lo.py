@@ -10,10 +10,12 @@ rewrite as a transcoded or hi HEVC channel.
 import argparse
 import logging
 import shlex
+import struct
 import time
 
 import pytest
 
+from unifi import hevc_flv
 from unifi.cams.rtsp import RTSPCam
 
 
@@ -83,3 +85,27 @@ async def test_feature_flags_advertise_h265_for_worker_encoded_lo():
     assert cam._emits_h265("video1") is False
     flags = await cam.get_feature_flags()
     assert "h265" in flags["videoCodecs"]
+
+
+@pytest.mark.parametrize("rate", [16000.0, 32000.0])
+def test_metadata_announces_the_sample_rate_of_the_source(rate):
+    # ffmpeg's own onMetaData says what it encodes; a fixed 32000 did not.
+    source = (
+        b"\x02\x00\x0aonMetaData\x08\x00\x00\x00\x02"
+        b"\x00\x0faudiosamplerate\x00"
+        + struct.pack(">d", rate)
+        + b"\x00\x0astreamName\x02\x00\x04NAME\x00\x00\x09"
+    )
+
+    out = hevc_flv.replace_metadata(source)
+
+    at = out.index(b"audioFrequency") + len(b"audioFrequency")
+    assert out[at] == 0
+    assert struct.unpack(">d", out[at + 1 : at + 9])[0] == rate
+
+
+def test_the_bridge_does_not_let_ffmpeg_correct_timestamp_overflows():
+    # Seen live: one stream's video froze at 2^32 / 90000 - 60 seconds.
+    args = make_cam().get_base_ffmpeg_args("video1")
+
+    assert "-correct_ts_overflow 0" in args

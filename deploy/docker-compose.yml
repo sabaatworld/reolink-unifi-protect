@@ -87,6 +87,9 @@ services:
       - --fw-build
       - "92ebf37.260724.1639"
       - rtsp
+      # Sound in Protect's low-latency (WebRTC) live view. Needs an image
+      # that knows the flag; older ones exit on it.
+      # - --opus-audio
       - -s
       - "rtsp://${CAM_USER}:${CAM_PASS}@${CAM_IP}:554/h264Preview_01_main"
       - "rtsp://${CAM_USER}:${CAM_PASS}@${CAM_IP}:554/h264Preview_01_sub"

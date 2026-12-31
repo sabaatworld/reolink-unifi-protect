@@ -221,3 +221,51 @@ def test_close_streams_tolerates_handle_removal(cert, monkeypatch):
         cam._ffmpeg_handles[i] = FakeHandle(pid=1)
     cam.close_streams()  # must not raise "dict changed size during iteration"
     assert cam._ffmpeg_handles == {}
+
+
+async def test_watchdog_records_recent_stream_progress(cam, monkeypatch):
+    idx = arm(cam, bytes_out=1000)
+    monkeypatch.setattr(cam, "_stream_output_bytes", lambda i: cam._output.get(i))
+    progress = {}
+    # Baseline tick does not count as flowing progress yet.
+    await cam._watchdog_tick(progress, now=100.0)
+    assert cam.has_recent_stream_progress(10.0, now=100.0) is False
+
+    # Advancing output marks the stream as flowing.
+    cam._output[idx] = 20_000
+    await cam._watchdog_tick(progress, now=105.0)
+    assert cam.has_recent_stream_progress(10.0, now=110.0) is True
+    assert cam.has_recent_stream_progress(10.0, now=120.0) is False
+
+    # Closing resets progress state.
+    await cam.close()
+    assert cam.has_recent_stream_progress(10.0, now=110.0) is False
+
+
+async def test_rtsp_is_upstream_healthy_probes_unique_sources(cert, monkeypatch):
+    args = argparse.Namespace(
+        cert=str(cert),
+        source=["rtsp://192.0.2.1/main", "rtsp://192.0.2.1/sub"],
+        snapshot_url="http://192.0.2.1/snap",
+        rtsp_transport="tcp",
+        hi_width=1920,
+        hi_height=1080,
+    )
+    cam = RTSPCam(args, logging.getLogger("test"))
+    seen = []
+
+    async def fake_probe(urls, timeout=3.0):
+        seen.append(list(urls))
+        return True
+
+    monkeypatch.setattr("unifi.cams.rtsp.probe_any_source", fake_probe)
+    assert await cam.is_upstream_healthy() is True
+    assert seen == [["rtsp://192.0.2.1/main", "rtsp://192.0.2.1/sub"]]
+
+
+def test_offline_cli_flags_have_expected_defaults():
+    parser = argparse.ArgumentParser()
+    RTSPCam.add_parser(parser)
+    args = parser.parse_args(["-s", "rtsp://192.0.2.1/main"])
+    assert args.offline_timeout == 30.0
+    assert args.offline_poll_interval == 5.0

@@ -26,11 +26,15 @@ use standard FLV for H.265. What actually works:
   plus `extendedFormat: true`. ffmpeg's ECMA-array metadata is replaced
   wholesale. ffmpeg's `PacketTypeMetadata` (4) tags are dropped.
 - **Every FLV tag carries a 16-byte wall-clock trailer** appended by the
-  camera (`unifi/clock_sync.py` re-implements it). The trailer's tick value
-  must be expressed in the *stream's own clock*: 90000 ticks/s for video,
-  the audio sample rate (e.g. 11025) otherwise. Getting this wrong doesn't
-  error — Protect's ingest (`ms`/`msr` services) silently drops FeedData and
-  live view spins forever.
+  camera (`unifi/clock_sync.py` re-implements it): a zero byte, a 3-byte clock
+  rate, 4 zero bytes, then a **64-bit** tick count. The count must be in the
+  *stream's own clock*: 90000 ticks/s for video and script tags, the sample rate
+  for AAC (16000 usually), 48000 for Opus. Getting this wrong doesn't always
+  error: Protect's ingest (`ms`/`msr` services) can silently drop FeedData and
+  live view spins forever. A real camera's video count passes 2^32 after 13.3 h
+  and carries on into the upper bytes; sending only the low 32 bits made
+  Protect see `Backward timestamp 47721832->49 on video track` and drop the
+  connection every 13.3 h.
 - Real cameras additionally prepend an 11-byte magic
   `DE 19 16 15 47 17 DE 19 16 75 50` before the FLV header. Protect 7.1.87
   ingests fine without it; newer versions may start validating it.
@@ -703,7 +707,7 @@ fallback) still wants a live NAS walk-test; the fan-out journal's
 Protect's media server maps each FLV frame to wall-clock time using
 `onClockSync.wallClock + (trailer_ms - onClockSync.streamClock)`, where
 `trailer_ms` comes from the 16-byte inter-tag trailer (`TrailerClock`
-elapsed seconds in 90 kHz / 11.025 kHz ticks). When an RTSP relay
+elapsed seconds in ticks of each track's clock). When an RTSP relay
 (MediaMTX) bursts a pre-buffered GOP on connect, `TrailerClock`'s
 offset shifts negative by the burst length (`-0.9 s` to `-2.0 s`).
 Writing raw FLV tag `timestamp` into `onClockSync.streamClock` while
@@ -714,3 +718,116 @@ boxes. `unifi/clock_sync.py` therefore sets
 `onClockSync.streamClock = int(round(trailer_ts * 1000))` so both
 clocks share one timeline (verified live within ±0.5 ms on the wire and
 ~0.25 s vs camera OSD in Protect exports).
+
+## 10. Upstream Camera Offline Detection & Protect Presence (2026-12-23)
+
+Protect's Device Service (`ds`, port `7442`) determines camera
+`CONNECTED` vs `DISCONNECTED` (Offline) state from the camera's WSS
+session (`/camera/1.0/ws`). Keeping the WSS open while the upstream
+camera is powered off leaves `connectedSince` set in Protect, causing
+continuous snapshot timeouts and `Recover stream camera FAILED!` loops.
+
+`unifi/health.py` probes configured `--source` URLs with a short-lived
+RTSP `DESCRIBE` (supporting Digest/Basic auth retry when credentials are
+present, never `SETUP`/`PLAY` and never CGI login sessions) and
+short-circuits on the first healthy source. While active `ffmpeg`
+streams are advancing bytes (`BaseCam.has_recent_stream_progress`), no
+active probes are sent. `Core.run()` gates initial connect until
+upstream is healthy (preventing online→offline flapping when the proxy
+restarts while a camera is down), disconnects cleanly (`await ws.close()`
++ `await cam.close()`) after `--offline-timeout` (default `30 s`) of
+continuous upstream failure, and reconnects after 2 consecutive healthy
+probes once the camera returns.
+
+## 11. Opus Audio Track And The WebRTC Live View (2026-12-30)
+
+Protect's web viewer (checked: Protect UI 7.4) picks its WebRTC player only if
+`featureFlags.audioCodecs` contains `opus`, or the camera has no usable
+microphone. Otherwise it plays buffered fMP4 over a WebSocket, which adds delay
+and copes badly with uneven camera timestamps.
+
+`ChangeVideoSettings` asks for `withOpus: true` and an `opusSampleRate`
+(24000; 16000 for edge models). What a real camera (G5 Turret Ultra) puts on
+port 7550, beside its ordinary AAC tags:
+
+| Property | Observed |
+|---|---|
+| Carrier | FLV tag type **10** |
+| Body | One raw Opus packet, no header; TOC `0xB8` (CELT wideband, mono, 20 ms) |
+| Size | 161 bytes every 20 ms (constant, about 64 kbit/s) |
+| Trailer clock | 48000 (AAC tags use 16000, video and script 90000) |
+| Order | Each track increases; the real camera's AAC and Opus tags do not interleave in time order |
+
+A one-time setup tag of type 10 precedes the packets. The bridge sends
+`CF 00 03 00`, the value two open projects report from real cameras (another
+reports `CF 00 03 02`); it was not captured here.
+
+The recorder stores only the AAC track.
+
+**The bridge's stream must not copy that interleaving.** Protect's media server
+treated the bridge's AAC and Opus tags as one audio sequence and dropped the
+connection on the first step back (`Backward timestamp ... on audio track of
+stream. Terminate connection`), looping every channel. `clock_sync`'s
+`AudioOrder` therefore holds Opus tags until the AAC tag that covers them,
+stamps them between it and the previous one, and raises an AAC stamp that would
+step back. Video is never touched.
+
+The AAC frame must not overtake its Opus packets either, so `unifi/opus_mux.py`
+holds an AAC frame, for at most 300 ms of media, until Opus has reached it.
+
+AAC trailers use the sample rate, read from the AAC sequence header, as a real
+camera does, and frames are counted in samples rather than in the whole
+milliseconds FLV carries. With a fixed 11025 Hz clock the recorder stored the
+track at 11025 and its RTSPS output counted those ticks as 16000 Hz samples:
+64 ms frames came out 44 ms apart, with a jump of over 1 s at every
+`onClockSync`. `onMetaData` and `ChangeVideoSettings` announce the same rate.
+No track's trailer time ever steps back, and frame times come from the
+monotonic clock, so a host clock step only moves the `onClockSync` mapping.
+
+A broken Opus track that had been working ends the pipeline, so that the stream
+restarts with live sound; one that never worked is left out.
+
+`ffmpeg` cannot write the Opus track into FLV, so `unifi/opus_mux.py` takes Opus from a
+second Ogg output of the same `ffmpeg` process. Two details matter:
+
+- Both outputs need the same `-output_ts_offset 1 -avoid_negative_ts disabled`.
+  Each muxer otherwise shifts its own timestamps and the tracks drift apart by
+  the audio priming delay or the start offset.
+- The Opus output needs `-vn -sn -dn`. Without it a source with no audio makes
+  `ffmpeg` encode the video into the Ogg pipe.
+
+## 12. Trailer Time Under Real Delivery (2026-12-30)
+
+`TrailerClock` ties media time to wall-clock. What real cameras and `ffmpeg`
+do to that, as measured on two bridged cameras:
+
+- **Uneven delivery is normal.** A camera's main stream reached `clock_sync` in
+  batches, some tags 1.2 s later than the best ones, with continuous media time.
+  Re-anchoring on each late tag made the clock jump and snap back: 6 % of the
+  recorded audio frames were bunched and one file had 73 jumps of up to 3.4 s.
+  The clock now moves only after 3 s in which every tag is more than 0.8 s late,
+  or at once when media time itself goes back.
+- **Protect discards a frame stamped more than 1000 ms before it arrives**
+  (`FeedData FAILED`, with a threshold of 1000 ms in the same line). So whatever the offset says,
+  no trailer is more than 0.8 s older than its arrival: what a short stall held
+  back is stamped closer together rather than thrown away.
+- **The start of a stream is still bunched.** A relay hands over its buffered
+  group of pictures at once (about 2 to 3 s of media), and those tags take their
+  arrival time. Spacing them would mean stamping frames seconds in the past and
+  holding the stream back at start.
+- **`ffmpeg` restarts FLV timestamps after 31 bits** (24.9 days); the Opus ones
+  added by `opus_mux` count on. Both are unwrapped modulo 2^31.
+- **Copied audio needs `-copyinkf:a`.** `ffmpeg` 7.1 otherwise drops every
+  copied AAC packet of these cameras.
+- **Camera audio that stops stalls the video**, for up to `ffmpeg`'s
+  interleave limit of 10 s: audio and video share one output. Not changed.
+- **Run `ffmpeg` with `-correct_ts_overflow 0` on RTSP inputs.** If a stream's
+  first timestamp is slightly below zero (it can be, with audio and video),
+  `ffmpeg` takes the stream to sit at the top of the 32-bit range and takes 2^32
+  off every timestamp from 2^32 / 90000 - 60 s (13 h 14 min) on. The muxer then
+  holds the last video timestamp while audio carries on. The RTSP demuxer
+  already counts in 64 bits.
+- **A stuck video track ends the pipeline.** Trailer times are clamped, so
+  Protect would not notice. `clock_sync` exits when video falls 30 s of media
+  behind audio for 5 s, and the stream watchdog starts again. Audio that stops
+  does not end it.

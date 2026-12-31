@@ -20,7 +20,7 @@ repos:
     hooks:
       - id: codespell
         exclude: package-lock\.json$
-        args: [-L, "renderd,uptodate"]
+        args: [-L, "renderd,uptodate,setts"]
 
   - repo: https://github.com/psf/black
     rev: 26.10.0

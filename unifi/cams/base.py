@@ -27,6 +27,7 @@ import websockets
 
 from unifi.core import RetryableError
 from unifi.hw_check import check_hw
+from unifi.opus_mux import OPUS_ARGS_MARKER, OPUS_OUT_TOKEN
 
 AVClientRequest = AVClientResponse = dict[str, Any]
 
@@ -58,6 +59,20 @@ class SmartDetectObjectType(Enum):
     PERSON = "person"
     VEHICLE = "vehicle"
     ANIMAL = "animal"
+
+
+# Both ffmpeg outputs take the same fixed offset so the Opus track stays in step
+# with the FLV one. It is large enough that no priming or B-frame delay turns a
+# timestamp negative; clock_sync's trailer clock absorbs it.
+OPUS_TIMING_ARGS = "-output_ts_offset 1 -avoid_negative_ts disabled"
+
+
+def libopus_available() -> bool:
+    try:
+        encoders = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"])
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return b"libopus" in encoders
 
 
 class UnifiCamBase(metaclass=ABCMeta):
@@ -113,6 +128,7 @@ class UnifiCamBase(metaclass=ABCMeta):
         # watchdog respawn a stream Protect isn't actively cycling.
         self._stream_meta: dict[str, tuple[str, tuple[str, int]]] = {}
         self._watchdog_task: Optional[asyncio.Task] = None
+        self._last_stream_progress_ts: Optional[float] = None
 
         # Set up ssl context for requests
         self._ssl_context = ssl.create_default_context()
@@ -240,11 +256,32 @@ class UnifiCamBase(metaclass=ABCMeta):
             help="Disable audio on every channel, including the reolink source",
         )
         parser.add_argument(
+            "--opus-audio",
+            action="store_true",
+            help="Also send audio as Opus, which Protect needs for its low-latency "
+            "live view (needs an ffmpeg with libopus; AAC is unchanged)",
+        )
+        parser.add_argument(
             "--lo-scale",
             action="store_true",
             help="With --lo-h265-transcode, scale lower channels to --lo-width x "
             "--lo-height using Intel QSV or VA-API (--hw-backend). A shared relay "
             "is required to consolidate upstream camera connections",
+        )
+        parser.add_argument(
+            "--offline-timeout",
+            type=float,
+            default=30.0,
+            help="Seconds upstream camera sources must remain continuously unreachable "
+            "before disconnecting from Protect so it shows the camera Offline "
+            "(0 disables)",
+        )
+        parser.add_argument(
+            "--offline-poll-interval",
+            type=float,
+            default=5.0,
+            help="Seconds between upstream camera health probes while idle/stalled "
+            "or waiting for an offline camera to recover",
         )
 
     async def _run(self, ws) -> None:
@@ -385,6 +422,60 @@ class UnifiCamBase(metaclass=ABCMeta):
             and not self._hw_transcoding(stream_index)
         )
 
+    def opus_enabled(self) -> bool:
+        """Whether an Opus track is sent and advertised. Warns once if not."""
+        enabled = getattr(self, "_opus_enabled", None)
+        if enabled is None:
+            enabled = self._opus_enabled = self._check_opus()
+        return enabled
+
+    def _check_opus(self) -> bool:
+        if not getattr(self.args, "opus_audio", False):
+            return False
+        reason = None
+        for stream_index in ("video1", "video2", "video3"):
+            if "-an" in self.get_extra_ffmpeg_args(stream_index).split():
+                reason = "audio is disabled"
+        if reason is None and not libopus_available():
+            reason = "ffmpeg has no libopus encoder"
+        if reason:
+            self.logger.warning(f"--opus-audio ignored: {reason}")
+        return reason is None
+
+    def _ffmpeg_argv(self, stream_index: str) -> list[str]:
+        try:
+            return shlex.split(self.get_extra_ffmpeg_args(stream_index))
+        except ValueError:
+            return []
+
+    def audio_sample_rate(self) -> int:
+        """The rate of the AAC this camera sends."""
+        argv = self._ffmpeg_argv("video1")
+        for flag, value in zip(argv, argv[1:]):
+            if flag in ("-ar", "-ar:a") and value.isdigit():
+                return int(value)
+        # Copied audio: these cameras' own AAC is 16 kHz.
+        return 16000
+
+    def get_opus_ffmpeg_args(self, stream_index: str = "") -> str:
+        """The second ffmpeg output that unifi.opus_mux turns into tag type 10.
+
+        It takes the same audio track through the same filter as the AAC, so
+        that live sound and recorded sound do not differ.
+        """
+        argv = self._ffmpeg_argv(stream_index)
+        pairs = list(zip(argv, argv[1:]))
+        filters = [v for f, v in pairs if f in ("-af", "-filter:a")]
+        maps = [v for f, v in pairs if f == "-map" and ":a" in v] or ["0:a:0?"]
+        audio_filter = filters[-1] if filters else self.AUDIO_RESYNC_FILTER
+        return (
+            " ".join(f"-map {shlex.quote(value)}" for value in maps)
+            + f" -vn -sn -dn -af {shlex.quote(audio_filter)}"
+            " -c:a libopus -ar 16000 -ac 1 -b:a 64k -vbr off -application lowdelay"
+            f" -frame_duration 20 {OPUS_TIMING_ARGS}"
+            f" -page_duration 20000 -flush_packets 1 -f ogg {OPUS_OUT_TOKEN}"
+        )
+
     def get_extra_ffmpeg_args(self, stream_index: str = "") -> str:
         args = self._extra_ffmpeg_args(stream_index)
         if getattr(self.args, "no_audio", False):
@@ -400,6 +491,19 @@ class UnifiCamBase(metaclass=ABCMeta):
     # against the video with at most 100 samples per second of stretch, and
     # it inserts or drops audio only when the error passes 1 second.
     AUDIO_RESYNC_FILTER = "aresample=async=100:min_hard_comp=1.0"
+
+    def get_audio_copy_args(self, stream_index: str = "") -> str:
+        """Keeps the first packets of copied audio.
+
+        ffmpeg 7.1 drops these cameras' AAC entirely when it is copied: no
+        packet is marked as a key frame.
+        """
+        argv = self._ffmpeg_argv(stream_index)
+        codec = None
+        for flag, value in zip(argv, argv[1:]):
+            if flag in ("-c", "-codec", "-c:a", "-codec:a", "-acodec"):
+                codec = value
+        return " -copyinkf:a" if codec == "copy" and "-an" not in argv else ""
 
     def get_audio_resync_args(self, stream_index: str = "") -> str:
         """Audio filter arguments for streams that re-encode audio.
@@ -492,6 +596,8 @@ class UnifiCamBase(metaclass=ABCMeta):
         codecs = ["h264"]
         if self._emits_h265("video1") or self._emits_h265("video2"):
             codecs.append("h265")
+        # Protect's web viewer uses its WebRTC player only with Opus on offer.
+        audio_codecs = ["aac", "opus"] if self.opus_enabled() else ["aac"]
         flags = {
             "mic": 1,
             "aec": [],
@@ -507,7 +613,7 @@ class UnifiCamBase(metaclass=ABCMeta):
             "smartDetectAudioTypes": [],
             "hasSmartDetect": True,
             "videoCodecs": codecs,
-            "audioCodecs": ["aac"],
+            "audioCodecs": audio_codecs,
             "audioStyle": ["nature"],
             "hasHdr": False,
             "hasWdr": True,
@@ -1536,11 +1642,10 @@ class UnifiCamBase(metaclass=ABCMeta):
                     "enabled": True,
                     "mode": 0,
                     "quality": 0,
-                    # The camera's native AAC is 16 kHz mono and is passed
-                    # through (-c:a copy) — the same rate the real UniFi
-                    # HEVC wire carries. volume 0 made Protect store
-                    # micVolume=0 / mic disabled.
-                    "sampleRate": 16000,
+                    # The rate actually sent (16 kHz, as a real camera, unless
+                    # the ffmpeg arguments say otherwise). volume 0 made
+                    # Protect store micVolume=0 / mic disabled.
+                    "sampleRate": self.audio_sample_rate(),
                     "type": "aac",
                     "volume": 100,
                 },
@@ -2474,6 +2579,12 @@ class UnifiCamBase(metaclass=ABCMeta):
             # start output as soon as packets arrive.
             "-analyzeduration",
             "0",
+            # ffmpeg takes a stream whose first timestamp is just below zero to
+            # sit at the top of the 32-bit range, and 13 h 14 min later takes
+            # 2^32 off every timestamp: the video froze there. RTSP needs no
+            # correction, its demuxer counts in 64 bits.
+            "-correct_ts_overflow",
+            "0",
         ]
 
         try:
@@ -2520,13 +2631,21 @@ class UnifiCamBase(metaclass=ABCMeta):
             hevc_filter = ""
             if self._emits_h265(stream_index):
                 hevc_filter = f"{sys.executable} -m unifi.hevc_flv | "
+            mux, output = "", "-f flv -"
+            if self.opus_enabled():
+                mux = f"{sys.executable} -m unifi.opus_mux -- "
+                output = (
+                    f"{OPUS_TIMING_ARGS} -f flv - {OPUS_ARGS_MARKER}"
+                    f" {self.get_opus_ffmpeg_args(stream_index)}"
+                )
             cmd = (
-                "ffmpeg -nostdin -loglevel error -y"
+                f"{mux}ffmpeg -nostdin -loglevel error -y"
                 f" {self.get_base_ffmpeg_args(stream_index)} -rtsp_transport"
                 f" {self.args.rtsp_transport} -i {shlex.quote(source)}"
                 f" {self.get_extra_ffmpeg_args(stream_index)}"
-                f"{self.get_audio_resync_args(stream_index)} -metadata"
-                f" streamName={stream_name} -f flv - | {hevc_filter}{sys.executable} -m"
+                f"{self.get_audio_resync_args(stream_index)}"
+                f"{self.get_audio_copy_args(stream_index)} -metadata"
+                f" streamName={stream_name} {output} | {hevc_filter}{sys.executable} -m"
                 " unifi.clock_sync"
                 f" {'--write-timestamps' if self._needs_flv_timestamps else ''} | nc"
                 f" {destination[0]} {destination[1]}"
@@ -2598,8 +2717,28 @@ class UnifiCamBase(metaclass=ABCMeta):
             self._analytics_start_wall_ms = None
             self._legacy_analytics_active = False
             self.motion_detect_enabled = None
+            self._last_stream_progress_ts = None
             self.close_streams()
             self._remove_scratch_files()
+
+    def has_recent_stream_progress(
+        self, max_age_s: float, now: Optional[float] = None
+    ) -> bool:
+        """Return True if any active stream advanced output bytes within max_age_s."""
+        last = getattr(self, "_last_stream_progress_ts", None)
+        if last is None:
+            return False
+        current = time.time() if now is None else now
+        age = current - last
+        return 0.0 <= age <= max_age_s
+
+    async def is_upstream_healthy(self) -> bool:
+        """Return True if the upstream camera/source is healthy.
+
+        Subclasses with network stream sources override this to run a
+        lightweight probe without opening CGI login sessions.
+        """
+        return True
 
     def close_streams(self):
         for stream in list(self._ffmpeg_handles):
@@ -2648,6 +2787,8 @@ class UnifiCamBase(metaclass=ABCMeta):
                 continue  # can't measure output here; never a false restart
             prev = progress.get(stream_index)
             if prev is None or produced > prev[0]:
+                if prev is not None and produced > prev[0]:
+                    self._last_stream_progress_ts = now
                 progress[stream_index] = (produced, now)
                 continue
             silent_for = now - prev[1]

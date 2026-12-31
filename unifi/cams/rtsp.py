@@ -21,6 +21,7 @@ from unifi.cams.base import (
     UnifiCamBase,
     jpeg_size,
 )
+from unifi.health import probe_any_source
 from unifi.reolink_isp import (
     ReolinkIsp,
     flicker_to_ae_mode,
@@ -4055,3 +4056,7 @@ class RTSPCam(UnifiCamBase):
 
     async def get_stream_source(self, stream_index: str) -> str:
         return self.stream_source[stream_index]
+
+    async def is_upstream_healthy(self) -> bool:
+        urls = list(dict.fromkeys(self.stream_source.values()))
+        return await probe_any_source(urls)

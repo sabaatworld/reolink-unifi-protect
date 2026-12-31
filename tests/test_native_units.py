@@ -12,6 +12,8 @@ reintroduces the Protect MSE stall this re-encode exists to fix.
 import re
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE = REPO_ROOT / "deploy" / "native"
 
@@ -115,3 +117,28 @@ def test_native_units_no_longer_pass_deprecated_movement_reports():
         assert "--ai-movement-reports" not in _unit(
             f"reolink-{instance}-bridge.service"
         )
+
+
+@pytest.mark.parametrize("instance", ["doorbell", "e1"])
+def test_bridge_units_send_opus_for_the_low_latency_viewer(instance):
+    bridge = _unit(f"reolink-{instance}-bridge.service")
+
+    command = bridge.split(" rtsp ", 1)[1]
+    assert "--opus-audio" in command.split()
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        f"reolink-{instance}-worker-{profile}.service"
+        for instance in ("e1", "doorbell")
+        for profile in ("main", "sub")
+    ],
+)
+def test_workers_do_not_let_ffmpeg_correct_timestamp_overflows(unit):
+    # A stream whose first timestamp is just below zero is taken to sit at the
+    # top of the 32-bit range: 13 h 14 min later ffmpeg subtracts 2^32 and the
+    # video freezes there. The RTSP demuxer already counts in 64 bits.
+    command = _unit(unit).split("ExecStart=")[1].splitlines()[0]
+
+    assert "-correct_ts_overflow 0" in command.split(" -i ")[0]

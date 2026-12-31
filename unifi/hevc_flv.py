@@ -191,6 +191,13 @@ def _extract_stream_name(body: bytes):
     return value.decode("utf-8", errors="replace") if len(value) == length else None
 
 
+def _extract_number(body: bytes, key: str):
+    marker = _amf_string(key) + bytes([0x00])  # AMF0 number
+    at = body.find(marker)
+    value = body[at + len(marker) : at + len(marker) + 8] if at >= 0 else b""
+    return struct.unpack(">d", value)[0] if len(value) == 8 else None
+
+
 def replace_metadata(body: bytes) -> bytes:
     """Swap ffmpeg's onMetaData for the vocabulary a real camera announces.
 
@@ -208,7 +215,8 @@ def replace_metadata(body: bytes) -> bytes:
     fields = {
         "audioBandwidth": 32000.0,
         "audioChannels": 1.0,
-        "audioFrequency": 32000.0,
+        # What ffmpeg says it encodes; 16000 is what a real camera sends.
+        "audioFrequency": _extract_number(body, "audiosamplerate") or 16000.0,
         "channelId": 0.0,
         "extendedFormat": True,
         "hasAudio": True,

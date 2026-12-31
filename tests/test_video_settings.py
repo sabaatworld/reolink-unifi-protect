@@ -10,6 +10,7 @@ from unifi.cams.rtsp import RTSPCam
 def _make_cam():
     cam = RTSPCam.__new__(RTSPCam)
     cam.args = SimpleNamespace(
+        ffmpeg_args="-c:v copy -ar 16000 -c:a aac",
         hi_codec="h264",
         hi_width=2560,
         hi_height=1920,
@@ -65,3 +66,13 @@ async def test_process_video_settings_ignores_scalar_video_fields():
     )
     cam.stop_video_stream.assert_called_once_with("video2")
     assert cam._streams["video1"] == "stream_hi"
+
+
+async def test_the_reply_announces_the_rate_of_the_audio_sent():
+    cam = _make_cam()
+    cam.args.ffmpeg_args = "-c:v copy -ar 32000 -c:a aac"
+
+    await cam.process_video_settings({"messageId": 1, "payload": {}})
+
+    audio = cam.gen_response.call_args.args[2]["audio"]
+    assert audio["sampleRate"] == 32000

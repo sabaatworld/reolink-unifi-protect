@@ -71,7 +71,9 @@ camera's own encoder.
 Worker and fan-out publisher normalize AAC to mono 16 kHz/32 kbit/s on CPU
 (first in the publishers with `first_pts=0`, again in the bridge; `-c:a copy`
 from the relay into FLV silently drops this camera's AAC, so the bridge
-re-encodes). GPU
+re-encodes). With `--opus-audio` the bridge's ffmpeg also encodes the same
+audio to Opus on a second output, which `unifi.opus_mux` adds to the FLV; it
+opens no further input. GPU
 encoding is intentionally off unless measured compatibility requires it.
 Talkback: current Protect negotiates Opus (`serverudp-rtp`); the bridge
 strips RTP headers, wraps Opus packets in Ogg framing, and decodes to
@@ -331,6 +333,9 @@ automate release pruning:
   re-staging its source (pruned releases keep only their wheel, not
   their tree), or pointing `current` back manually before pruning
   removes it — prune always spares the `current` target.
+  A release older than a flag exits on it: before going back to one without
+  `--opus-audio`, remove that flag from the bridge unit and run
+  `systemctl daemon-reload`.
 
 ## Baichuan Fan-Out Units (Pull Dedupe)
 
