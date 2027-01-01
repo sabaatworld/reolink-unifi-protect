@@ -8,6 +8,10 @@ Changed, Deprecated, Removed, Fixed, Security. Empty ones are omitted.
 
 ### Fixed
 
+- A fan-out stream no longer falls behind live after the camera's audio drops
+  out, as it does when talking through the camera. Video and audio now reach
+  ffmpeg as one input on one clock. The fan-out units no longer set
+  `VIDEO_FPS`.
 - Video frames are kept at least 2 ms apart, so UniFi Protect's live view no
   longer loses frames that shared a timestamp.
 

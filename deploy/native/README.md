@@ -62,7 +62,7 @@ despite the Constant frame-rate mode, which makes Protect's desktop
 MSE player stall/reconnect every ~15 s. Keep the worker's `-r`/`-g`/`-b:v`
 and the bridge's `--lo-fps` in sync with the camera's sub encoder settings.
 The main profile is unchanged (2560×1920@20, 4096 kbit/s, GOP 2 s, copied
-through; fan-out `VIDEO_FPS=20`).
+through).
 The worker also sets `sliced-threads=0`: ultrafast's sliced threads emit two
 slices per frame, and Protect's live path drops/misassembles the second
 slice (bottom half renders flat gray on mobile, green on desktop, while
@@ -360,10 +360,11 @@ RTSP sub via its host `.bak` unit), enable the boxes-only fan-out
 (`reolink-<instance>-boxes.service` templates: same sink, no
 publisher), `daemon-reload`, restart the worker + boxes unit +
 bridge — restoring the separate worker + boxes-only fan-out topology.
-Lessons baked into `fanout.mjs` (see PROTOCOL-NOTES §8): per-input
-ffmpeg probe limits, independent per-input write chains (a shared
-chain deadlocks against ffmpeg probing on large keyframes),
-wallclock pipe timestamps, session-scoped publisher teardown (the old
+Lessons baked into `fanout.mjs` (see PROTOCOL-NOTES §8): short ffmpeg
+probe limits, one MPEG-TS input carrying both streams on one clock (two
+inputs let a loss of audio hold video back for good; the clock is the
+camera's, never arrival time), session-scoped
+publisher teardown (the old
 ffmpeg is awaited before retry, so the in-process backoff actually
 runs), a 30 s frame-stall session end (pings do not count as frame
 activity), sink heartbeats only while a session is active (so a

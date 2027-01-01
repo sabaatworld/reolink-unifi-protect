@@ -634,11 +634,31 @@ One `BaichuanVideoStream` pull (nodelink-js 0.6.10) per profile,
 
 `additionalHeader` fires once per video frame on the same pull
 (median length 144–152 B idle). Consequences for fan-out publishing:
-both profiles can be piped to ffmpeg as-is (video: raw annex-B at
-fixed input framerate; audio: ADTS AAC pipe input), matching the
-existing workers' normalization chains. E1-sub publisher input must
-be declared H.264 — assuming HEVC from the worker's output codec
-would be wrong.
+video is copied as raw annex-B (H.264 here: no access unit delimiters,
+SPS/PPS before every IDR) and audio is ADTS AAC, one frame per event.
+Assuming HEVC for E1-sub from the worker's output codec would be wrong.
+
+**Audio is not continuous.** Audio frames carry no timestamp, and an E1
+loses about 0.6–0.8 s of audio when its speaker channel opens and again
+when it closes; video loses nothing. The publisher therefore stamps both
+streams from one clock and hands ffmpeg a single MPEG-TS input.
+
+The clock is the camera's, not arrival time. Every video frame carries a
+32-bit microsecond counter (wraps every 71 minutes); audio interleaved with
+it stayed within 80 ms of that counter on both cameras. Arrival time is
+useless for audio on a congested link: a doorbell's main stream arrived in
+bursts with pauses of 0.9 s many times a minute, and up to 8 s late for tens
+of seconds, losing nothing. Under congestion the camera also discards whole
+stretches (14 s of both streams seen), which the counter shows. With two
+inputs (video stamped by arrival, audio timed by counting samples) ffmpeg
+stops reading video to wait for the audio that is now behind, and never
+recovers: it allows an input to run at most 100 ms ahead of the slowest
+output stream, with no option to change that. Three settings matter on the
+single input: `-dts_delta_threshold 3600` (a filled gap over 10 s would
+otherwise be read as a broken MPEG-TS timeline and shift both streams),
+`-max_interleave_delta 500000` (the default holds video up to 10 s for
+absent audio), and a cap on the gap that is filled (ffmpeg allocates the
+silence at once).
 
 G2 publishing proof (2026-12-16, isolated temp MediaMTX on a spare
 loopback port, production relays untouched): the fan-out publisher
@@ -660,15 +680,11 @@ live in production (units `reolink-e1-fanout` /
 alignment on the production relays (starts within ~0.1–0.25 s),
 injection tests through the bridge sink, and rollback drills
 (retained worker + boxes-only fan-out units restore the previous
-topology unattended; see deploy/native/README). Two publisher lessons from the spikes: (1) default
-ffmpeg input probing (5 MB per input) stalls for minutes on the
-~35 kbit/s audio pipe — per-input `-analyzeduration 2000000
--probesize 1000000` is required; (2) video and audio pipe writes
-must use independent queues — a shared write chain deadlocks
-against ffmpeg's input probing on large doorbell keyframes (the
-publisher sat at 0% CPU producing nothing until the chains were
-split, after which the doorbell path published within ~15 s with
-zero non-monotonic DTS).
+topology unattended; see deploy/native/README). One publisher lesson from the spikes still
+applies: default ffmpeg input probing (5 MB) stalls for minutes on a
+low-bitrate input, so `-analyzeduration 2000000 -probesize 1000000` is
+required. The G2 proof above used two pipe inputs; that design was replaced
+by the single input described above.
 
 Review fixes (2026-12-16, release `fanoutfix-20261216`): a post-ship
 review found the publisher lifecycle defeated its own retry loop —

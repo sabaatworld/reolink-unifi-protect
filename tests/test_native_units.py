@@ -64,7 +64,6 @@ def test_doorbell_fanout_publishes_main_at_camera_rate():
     bridge = _unit("reolink-doorbell-bridge.service")
     relay = _unit("mediamtx.yml.example")
     assert _env(fanout, "PROFILE") == "main"
-    assert _env(fanout, "VIDEO_FPS") == "20"
     assert _env(fanout, "AI_POST_FAST_MS") == "100"
     assert _env(fanout, "AI_POST_HEARTBEAT_MS") == "400"
     publish = _env(fanout, "PUBLISH_PATH")
@@ -84,7 +83,6 @@ def test_e1_fanout_wiring_matches_worker_bridge_and_relay():
     worker_sub = _unit("reolink-e1-worker-sub.service")
     relay = _unit("mediamtx-e1.yml.example")
     assert _env(fanout, "PROFILE") == "sub"
-    assert _env(fanout, "VIDEO_FPS") == "15"
     assert _env(fanout, "AI_POST_FAST_MS") == "100"
     assert _env(fanout, "AI_POST_HEARTBEAT_MS") == "400"
     publish = _env(fanout, "PUBLISH_PATH")
@@ -107,9 +105,15 @@ def test_boxes_only_rollback_units_have_no_publisher_path():
     for instance, port in (("doorbell", "18099"), ("e1", "18100")):
         unit = _unit(f"reolink-{instance}-boxes.service")
         assert "PUBLISH_PATH" not in unit
-        assert "VIDEO_FPS" not in unit
         assert f"SINK_URL=http://127.0.0.1:{port}/detections" in unit
         assert "fanout.mjs" in unit
+
+
+def test_fanout_units_set_no_frame_rate():
+    # The publisher stamps frames as they arrive; no unit declares a rate.
+    for instance in ("doorbell", "e1"):
+        for role in ("fanout", "boxes"):
+            assert "VIDEO_FPS" not in _unit(f"reolink-{instance}-{role}.service")
 
 
 def test_native_units_no_longer_pass_deprecated_movement_reports():

@@ -2,8 +2,8 @@
 //
 // Publisher mode (PUBLISH_PATH set; native systemd units): one live
 // pull carries both the published video profile and the AI boxes.
-//   BaichuanVideoStream (profile) ─┬─ videoAccessUnit ─► ffmpeg ─► MediaMTX (loopback RTSP)
-//                                  ├─ audioFrame (ADTS AAC) ────► ffmpeg input 2
+//   BaichuanVideoStream (profile) ─┬─ videoAccessUnit ─┬─ publisher.mjs ─► ffmpeg ─► MediaMTX
+//                                  ├─ audioFrame (AAC) ──┘   (one MPEG-TS input, loopback RTSP)
 //                                  └─ additionalHeader ─► decode.mjs ─► bridge AI sink (HTTP)
 //
 // Boxes-only mode (PUBLISH_PATH unset; bridge-supervised in Docker
@@ -22,11 +22,11 @@
 // push-fallback synthetic start.
 import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { once } from "node:events";
 import { pathToFileURL } from "node:url";
 import { ReolinkBaichuanApi, BaichuanVideoStream } from "@apocaliss92/nodelink-js";
 import { decodeCopies, createSizeLatch } from "./decode.mjs";
 import { shouldPost, buildPostBody } from "./posting.mjs";
+import { publisherArgs, createPublisherInput } from "./publisher.mjs";
 
 const HOST = process.env.CAM_IP;
 const USER = process.env.CAM_USER || "admin";
@@ -34,7 +34,6 @@ const PASS = process.env.CAM_PASS || process.env.REOLINK_AI_PASSWORD;
 const SINK = process.env.SINK_URL;
 const PROFILE = process.env.PROFILE || "sub";
 const PUBLISH_PATH = process.env.PUBLISH_PATH || null;
-const VIDEO_FPS = Number(process.env.VIDEO_FPS || (PROFILE === "main" ? 20 : 15));
 
 export function resolvePostIntervals(env) {
   return {
@@ -44,29 +43,6 @@ export function resolvePostIntervals(env) {
 }
 const { fastMs: FAST_MS, heartbeatMs: HEARTBEAT_MS } = resolvePostIntervals(process.env);
 const QUIET = { log() {}, error() {}, warn() {}, debug() {} };
-
-export function publisherArgs({ videoFormat, publishPath, fps }) {
-  return [
-    "-nostdin", "-loglevel", "warning", "-y",
-    "-fflags", "+genpts+discardcorrupt",
-    // Pipe inputs carry no timestamps; stamp by arrival wallclock
-    // (frames arrive realtime from Baichuan). Framerate-only input
-    // produced non-monotonic DTS in the G2 spike. Short probe limits
-    // are essential: with defaults ffmpeg probes for 5 MB per input,
-    // which the ~35 kbit/s audio pipe takes many minutes to fill.
-    "-use_wallclock_as_timestamps", "1",
-    "-analyzeduration", "2000000", "-probesize", "1000000",
-    "-f", videoFormat, "-framerate", String(fps), "-i", "pipe:0",
-    "-analyzeduration", "2000000", "-probesize", "1000000",
-    "-f", "aac", "-i", "pipe:3",
-    "-map", "0:v:0", "-map", "1:a:0",
-    "-c:v", "copy",
-    "-c:a", "aac", "-ar", "16000", "-ac", "1", "-b:a", "32k",
-    "-af", "aresample=async=1000:min_hard_comp=0.100:first_pts=0",
-    "-avoid_negative_ts", "make_zero",
-    "-rtsp_transport", "tcp", "-f", "rtsp", publishPath,
-  ];
-}
 
 const LABELS = { person: "person", people: "person", vehicle: "vehicle", animal: "animal", dog_cat: "animal" };
 const T2_CLASS = { 1: "people", 2: "vehicle", 3: "animal" };
@@ -164,7 +140,6 @@ export function attachPipeErrorHandlers(proc, onError) {
     [0, proc?.stdin ?? proc?.stdio?.[0]],
     [1, proc?.stdout ?? proc?.stdio?.[1]],
     [2, proc?.stderr ?? proc?.stdio?.[2]],
-    [3, proc?.stdio?.[3]],
   ];
   for (const [fd, stream] of streams) {
     if (stream && typeof stream.on === "function") {
@@ -232,20 +207,24 @@ async function main() {
     process.exit(2);
   }
   const publisherMode = Boolean(PUBLISH_PATH);
-  // Independent chains per input fd: a single shared chain deadlocks
-  // against ffmpeg's input probing (a large video AU write blocks
-  // awaiting drain while ffmpeg waits for audio packets queued
-  // behind it). Verified live in the doorbell G2 spike.
-  let videoChain = Promise.resolve();
-  let audioChain = Promise.resolve();
-
   function ensurePublisher(videoType, gen) {
     if (!publisherMode || publisher) return;
-    const videoFormat = videoType === "H265" ? "hevc" : "h264";
-    const args = publisherArgs({ videoFormat, publishPath: PUBLISH_PATH, fps: VIDEO_FPS });
-    console.log(`fanout: spawning publisher (${videoFormat} -> ${PUBLISH_PATH})`);
-    const proc = spawn("ffmpeg", args, { stdio: ["pipe", "pipe", "pipe", "pipe"] });
+    const codec = videoType === "H265" ? "H265" : "H264";
+    const args = publisherArgs({ publishPath: PUBLISH_PATH });
+    console.log(`fanout: spawning publisher (${codec} -> ${PUBLISH_PATH})`);
+    const proc = spawn("ffmpeg", args, { stdio: ["pipe", "pipe", "pipe"] });
     const handle = { proc, gen };
+    handle.input = createPublisherInput({
+      proc,
+      videoType: codec,
+      now: () => performance.now(),
+      onFailure: (reason) => {
+        if (publisher === handle && !publisherStopping) {
+          console.error(`fanout: ${reason}; ending session for retry`);
+          publisherFailed = true;
+        }
+      },
+    });
     publisher = handle;
     attachPipeErrorHandlers(proc, (fd, e) => {
       if (publisher === handle && !publisherStopping) {
@@ -269,24 +248,6 @@ async function main() {
         publisherFailed = true;
       }
     });
-  }
-
-  function enqueueWrite(fd, data) {
-    const handle = publisher;
-    const gen = sessionGen;
-    if (!handle) return Promise.resolve();
-    const writeOne = async () => {
-      if (publisher !== handle || gen !== sessionGen || handle.proc.killed) return;
-      const stream = fd === 0 ? handle.proc.stdin : handle.proc.stdio[3];
-      if (!stream || stream.destroyed || stream.writableEnded) return;
-      if (!stream.write(data)) await once(stream, "drain");
-    };
-    if (fd === 0) {
-      videoChain = videoChain.then(writeOne).catch(() => {});
-      return videoChain;
-    }
-    audioChain = audioChain.then(writeOne).catch(() => {});
-    return audioChain;
   }
 
   // Posting tick: identical contract in both modes.
@@ -372,13 +333,13 @@ async function main() {
         lastFrameMs = Date.now();
         lastProgressMs = Date.now();
         ensurePublisher(au.videoType, gen);
-        void enqueueWrite(0, au.data);
+        publisher?.input.video(au.data, au.isKeyframe, au.microseconds);
       });
       stream.on("audioFrame", (data) => {
         if (gen !== sessionGen) return;
         lastFrameMs = Date.now();
         lastProgressMs = Date.now();
-        if (publisher) void enqueueWrite(3, data);
+        publisher?.input.audio(data);
       });
       stream.on("additionalHeader", (h) => {
         if (gen !== sessionGen) return;
@@ -395,8 +356,19 @@ async function main() {
       sessionActive = true;
       lastFrameMs = Date.now();
       let lastPing = Date.now();
+      let lastAudioLog = 0;
+      let loggedAudio = "";
       for (;;) {
         if (streamFailed || publisherFailed) break;
+        if (publisher && Date.now() - lastAudioLog >= 60000) {
+          const { audioGaps, audioDropped } = publisher.input.stats();
+          const line = `fanout: audio gaps filled=${audioGaps} frames dropped=${audioDropped}`;
+          if ((audioGaps || audioDropped) && line !== loggedAudio) {
+            console.log(line);
+            loggedAudio = line;
+            lastAudioLog = Date.now();
+          }
+        }
         if (Date.now() - lastFrameMs > 30000) {
           console.error("fanout: no frames for 30s; ending session for retry");
           break;
@@ -429,8 +401,6 @@ async function main() {
       publisherFailed = false;
       streamFailed = false;
       publisherStopping = false;
-      videoChain = Promise.resolve();
-      audioChain = Promise.resolve();
       latest = [];
       latestFrame = null;
       lastSentFrameKey = null;

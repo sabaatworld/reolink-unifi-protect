@@ -34,7 +34,7 @@ jobs:
             python3 -c "from unifi.cams.rtsp import RTSPCam"
             python3 -m pip check
             node --version
-            node --check /opt/ai-fanout/fanout.mjs && node --check /opt/ai-fanout/posting.mjs && node --check /opt/ai-fanout/decode.mjs
+            node --check /opt/ai-fanout/fanout.mjs && node --check /opt/ai-fanout/posting.mjs && node --check /opt/ai-fanout/decode.mjs && node --check /opt/ai-fanout/publisher.mjs && node --check /opt/ai-fanout/mpegts.mjs
             cd /opt/ai-fanout
             node --input-type=module -e "await import(\"@apocaliss92/nodelink-js\")"
             test -f /usr/lib/x86_64-linux-gnu/dri/radeonsi_drv_video.so

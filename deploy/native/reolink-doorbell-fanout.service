@@ -11,7 +11,6 @@ Group=doorbell-bridge
 EnvironmentFile=/etc/reolink-doorbell-bridge/doorbell.env
 Environment="PROFILE=main"
 Environment="PUBLISH_PATH=rtsp://127.0.0.1:18554/doorbell_main"
-Environment="VIDEO_FPS=20"
 Environment="SINK_URL=http://127.0.0.1:18099/detections"
 Environment="AI_POST_FAST_MS=100"
 Environment="AI_POST_HEARTBEAT_MS=400"

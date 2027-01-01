@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import logging
+import re
 from pathlib import Path
 
 import pytest
@@ -530,3 +531,24 @@ def test_event_clocks_fall_back_on_bad_frame_stamp(tmp_path):
     good = now_ms - 250
     asyncio.run(c.trigger_motion_update(descriptors, frame_wall_ms=good))
     assert sent[-1]["clockWall"] == good
+
+
+def test_dockerfile_copies_every_fanout_module():
+    """The image copies fan-out files by name; a missed module fails at start."""
+    root = Path(__file__).resolve().parents[1]
+    fanout = root / "deploy" / "ai-fanout"
+    needed, todo = set(), ["fanout.mjs"]
+    while todo:
+        name = todo.pop()
+        if name in needed:
+            continue
+        needed.add(name)
+        todo += re.findall(r'from "\./([\w.-]+\.mjs)"', (fanout / name).read_text())
+    copied = re.search(
+        r"^COPY (deploy/ai-fanout/fanout\.mjs.*)$",
+        (root / "Dockerfile.vaapi").read_text(),
+        re.M,
+    ).group(1)
+    assert {"mpegts.mjs", "publisher.mjs"} <= needed
+    for name in needed:
+        assert f"deploy/ai-fanout/{name}" in copied

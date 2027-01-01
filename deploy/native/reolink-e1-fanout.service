@@ -11,7 +11,6 @@ Group=e1-bridge
 EnvironmentFile=/etc/reolink-e1-bridge/e1.env
 Environment="PROFILE=sub"
 Environment="PUBLISH_PATH=rtsp://127.0.0.1:18555/e1_sub_raw"
-Environment="VIDEO_FPS=15"
 Environment="SINK_URL=http://127.0.0.1:18100/detections"
 Environment="AI_POST_FAST_MS=100"
 Environment="AI_POST_HEARTBEAT_MS=400"
