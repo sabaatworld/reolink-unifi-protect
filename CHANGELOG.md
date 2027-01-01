@@ -6,7 +6,10 @@ Changed, Deprecated, Removed, Fixed, Security. Empty ones are omitted.
 
 ## [Unreleased]
 
-- _Nothing yet._
+### Fixed
+
+- Video frames are kept at least 2 ms apart, so UniFi Protect's live view no
+  longer loses frames that shared a timestamp.
 
 ## [1.0.0] - 2026-12-17
 

@@ -885,3 +885,127 @@ def test_audio_that_stops_does_not_end_the_pipeline(monkeypatch):
     ]
 
     run_main(monkeypatch, [t for t, _ in silent], [START] + [a for _, a in silent])
+
+
+# --- video frames stay far enough apart to be told apart -------------------
+
+# The recorder can drop a video frame stamped in the same millisecond as the one
+# before it.
+MIN_STEP = 0.0019  # 2 ms, less the truncation to whole 90 kHz ticks
+
+
+def video_stamps(monkeypatch, media_ms, arrivals):
+    tags = [flv_tag(9, ms, b"\x17\x01" + bytes(20)) for ms in media_ms]
+    out = run_main(monkeypatch, tags, [START] + [START + a for a in arrivals])
+    return [t["seconds"] for t in read_stream(out) if t["type"] == 9]
+
+
+def steps(stamps):
+    return [b - a for a, b in zip(stamps, stamps[1:])]
+
+
+def paced(count, step=0.066):
+    return [1.0 + i * step for i in range(count)]
+
+
+def test_video_frames_that_arrive_together_stay_apart(monkeypatch):
+    # Ten frames handed over at once, ahead of their usual time.
+    arrivals = paced(60)
+    arrivals[20:30] = [arrivals[20]] * 10
+    got = video_stamps(monkeypatch, [i * 66 for i in range(60)], arrivals)
+    assert min(steps(got)) >= MIN_STEP
+
+
+def test_video_frames_with_one_source_time_stay_apart(monkeypatch):
+    media = [i * 66 for i in range(30)]
+    media[11] = media[10]
+    media[12] = media[10] + 1
+    got = video_stamps(monkeypatch, media, paced(30))
+    assert min(steps(got)) >= MIN_STEP
+
+
+def test_video_frames_held_by_a_stall_stay_apart(monkeypatch):
+    arrivals = paced(200)
+    held = [i for i, a in enumerate(arrivals) if 3.0 < a < 8.0]
+    for i in held:
+        arrivals[i] = arrivals[held[-1]]
+    got = video_stamps(monkeypatch, [i * 66 for i in range(200)], arrivals)
+    assert min(steps(got)) >= MIN_STEP
+    # Still within what Protect accepts.
+    assert max(a - g for a, g in zip(arrivals, got)) <= 0.81
+
+
+def test_video_timing_returns_to_the_source_after_a_burst(monkeypatch):
+    arrivals = paced(90)
+    arrivals[20:30] = [arrivals[20]] * 10
+    got = video_stamps(monkeypatch, [i * 66 for i in range(90)], arrivals)
+    assert all(abs(step - 0.066) < 0.001 for step in steps(got)[-30:])
+    assert got[-1] <= arrivals[-1] + 1e-3
+
+
+def test_a_ten_second_backlog_is_not_stamped_ahead_of_its_arrival(monkeypatch):
+    # ffmpeg holds video at most 10 s: 300 frames of 30 fps, delivered at once.
+    arrivals = paced(360, 0.033)
+    arrivals[30:330] = [arrivals[329]] * 300
+    got = video_stamps(monkeypatch, [i * 33 for i in range(360)], arrivals)
+    assert min(steps(got)) >= MIN_STEP
+    assert max(g - a for g, a in zip(got, arrivals)) <= 1e-3
+
+
+def test_a_media_time_restart_keeps_video_moving_forward(monkeypatch):
+    media = [100_000 + i * 66 for i in range(40)] + [i * 66 for i in range(40)]
+    arrivals = paced(80)
+    arrivals[40:50] = [arrivals[40]] * 10
+    got = video_stamps(monkeypatch, media, arrivals)
+    assert min(steps(got)) >= MIN_STEP
+
+
+def test_the_marker_of_a_pushed_video_frame_matches_its_trailer(monkeypatch):
+    tags = [flv_tag(9, i * 66, b"\x17\x01" + bytes(20)) for i in range(300)]
+    # Twenty frames handed over at once, over the frame at 5016 ms, which gets
+    # the first marker: that frame is one the spacing rule moves.
+    arrivals = paced(300)
+    arrivals[70:90] = [arrivals[70]] * 20
+    out = run_main(monkeypatch, tags, [START] + [START + a for a in arrivals])
+    pairs = markers_with_their_tag(read_stream(out))
+    assert len(pairs) >= 3
+    assert 5016 in [tag["timestamp"] for _, tag in pairs]
+    for marker, tag in pairs:
+        data = marker["payload"]
+        value = {}
+        for name in (b"streamClock", b"wallClock"):
+            at = data.index(name) + len(name) + 1
+            value[name] = struct.unpack(">d", data[at : at + 8])[0]
+        assert marker["seconds"] == pytest.approx(tag["seconds"], abs=2 / 90000)
+        assert value[b"streamClock"] == pytest.approx(tag["seconds"] * 1000, abs=1)
+        assert value[b"wallClock"] / 1000 - START == pytest.approx(
+            tag["seconds"], abs=0.001
+        )
+
+
+def test_a_sequence_header_and_its_first_keyframe_both_go_out(monkeypatch):
+    tags = [
+        flv_tag(9, 0, b"\x17\x00" + bytes(20)),
+        flv_tag(9, 0, b"\x17\x01" + bytes(20)),
+        flv_tag(9, 66, b"\x27\x01" + bytes(20)),
+    ]
+    out = run_main(monkeypatch, tags, [START, START + 1, START + 1, START + 1.066])
+    got = [t["seconds"] for t in read_stream(out) if t["type"] == 9]
+    assert got == pytest.approx([1.0, 1.002, 1.066], abs=1e-4)
+
+
+def test_spacing_moves_video_only_a_little_against_audio(monkeypatch):
+    # 5 s held up and then delivered at once, with both audio tracks.
+    tags = av_tags(0, 150)
+    held_from = START + 2.0
+    arrivals = [
+        held_from + 5.0 if held_from < at < held_from + 5.0 else at
+        for at in real_time(tags, START)
+    ]
+    out = run_main(monkeypatch, tags, [START] + arrivals)
+    stream = read_stream(out)
+    video = [(t["timestamp"], t["seconds"]) for t in of(stream, 9)]
+    audio = {t["timestamp"]: t["seconds"] for t in of(stream, 8)}
+    apart = [abs(s - audio[ms]) for ms, s in video if ms in audio]
+    # 2 ms for each of the 78 frames that were held, and one frame of slack.
+    assert max(apart) <= 78 * 0.002 + 0.07

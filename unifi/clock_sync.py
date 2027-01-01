@@ -56,7 +56,8 @@ class TrailerClock:
 
     - the offset follows the SMALLEST (arrival - media) seen, i.e. the tags
       that were delayed least. A trailer is therefore never later than the
-      tag's real arrival, and Protect never sees a frame "from the future";
+      tag's real arrival, and Protect never sees a frame "from the future"
+      (except that the caller keeps video frames MIN_VIDEO_STEP apart);
     - when arrival runs ahead of media time the offset only creeps up, at
       MAX_SLEW seconds per second of media. That follows camera clock drift
       and ignores bursts;
@@ -134,6 +135,9 @@ class TrailerClock:
 
 
 SYNC_INTERVAL_MS = 5000
+# The recorder can drop a video frame stamped in the same millisecond as the one
+# before it, and a browser playing H.265 does not recover from the missing frame.
+MIN_VIDEO_STEP = 0.002
 # Video this far behind audio, in media time and for that long in real time, has
 # stopped moving. ffmpeg's own interleaving never holds more than 10 s.
 STUCK_BEHIND = 30.0
@@ -354,9 +358,10 @@ def main(args):
     audio_rate = None
     rate_reported = False
     media_ms = None
-    # Latest trailer time written for each track; Protect drops the connection
-    # on any step back. (The AAC and Opus sequence is kept by AudioOrder.)
-    video_ts = 0.0
+    # Latest video trailer time; each is at least MIN_VIDEO_STEP after the one
+    # before, and Protect drops the connection on any step back. (The AAC and
+    # Opus sequence is kept by AudioOrder.)
+    video_ts = -MIN_VIDEO_STEP
     # Latest media time of each track, and since when video has been left behind.
     latest = {}
     stuck_since = None
@@ -447,7 +452,7 @@ def main(args):
         else:
             rate = VIDEO_RATE
             if packet_type == VIDEO_TAG_TYPE:
-                trailer_ts = video_ts = max(trailer_ts, video_ts)
+                trailer_ts = video_ts = max(trailer_ts, video_ts + MIN_VIDEO_STEP)
         if last_sync is None:
             last_sync = media_ms
         # Every SYNC_INTERVAL_MS of MEDIA time (arrival is bursty, so counting

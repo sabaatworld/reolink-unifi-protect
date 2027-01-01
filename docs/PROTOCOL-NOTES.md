@@ -814,7 +814,13 @@ do to that, as measured on two bridged cameras:
 - **The start of a stream is still bunched.** A relay hands over its buffered
   group of pictures at once (about 2 to 3 s of media), and those tags take their
   arrival time. Spacing them would mean stamping frames seconds in the past and
-  holding the stream back at start.
+  holding the stream back at start. Bunched video frames are 2 ms apart.
+- **Video frames must not share a millisecond.** The recorder can drop a video
+  frame stamped in the same millisecond as the one before (seen as a frame that
+  never reaches the browser), and Chrome's H.265 WebRTC view does not recover
+  from the missing frame: the tile freezes until reloaded. `clock_sync` keeps
+  video trailers at least 2 ms apart, so frames that arrive together can be
+  stamped slightly after their arrival.
 - **`ffmpeg` restarts FLV timestamps after 31 bits** (24.9 days); the Opus ones
   added by `opus_mux` count on. Both are unwrapped modulo 2^31.
 - **Copied audio needs `-copyinkf:a`.** `ffmpeg` 7.1 otherwise drops every
