@@ -6,14 +6,46 @@ Changed, Deprecated, Removed, Fixed, Security. Empty ones are omitted.
 
 ## [Unreleased]
 
+1.1.0, not 1.0.1: adds Opus live audio, offline detection and motion events;
+nothing you need to change.
+
+### Added
+
+- `--opus-audio` sends an Opus track beside AAC, so UniFi Protect's web viewer
+  plays the camera over WebRTC instead of buffered video, with less delay.
+  Recordings keep the same AAC audio. Off by default; the native bridge units
+  now set it. It needs an ffmpeg with libopus.
+- A camera that stops answering is shown as Offline in Protect and comes back
+  on its own. `--offline-timeout` (default 30 s, `0` turns it off) and
+  `--offline-poll-interval` tune it.
+- General motion events from the camera's pixel motion, beside person, vehicle
+  and animal detections, so Protect's motion timeline and motion state work.
+  On with `--reolink-push-ai`; `--no-reolink-push-motion` turns it off.
+
+### Changed
+
+- The native fan-out units no longer set `VIDEO_FPS`, and it is no longer
+  read. A unit that still sets it keeps working.
+
 ### Fixed
 
 - A fan-out stream no longer falls behind live after the camera's audio drops
-  out, as it does when talking through the camera. Video and audio now reach
-  ffmpeg as one input on one clock. The fan-out units no longer set
-  `VIDEO_FPS`.
+  out, as it does when talking through the camera.
+- Live view and recordings no longer get bunched or jumping audio, or lose
+  frames that arrived late after a short stall.
 - Video frames are kept at least 2 ms apart, so UniFi Protect's live view no
   longer loses frames that shared a timestamp.
+- Streams no longer freeze or drop after about 13 hours of running.
+- The camera's Protect setting for motion detection is now honoured.
+
+When going back to a release without `--opus-audio`, remove that flag from the
+bridge unit first, or the older release exits on it.
+
+Tested with: Reolink Video Doorbell WiFi and E1 Outdoor Pro on a UDM Pro
+(native systemd deployment; 711 Python and 36 Node tests); Opus live view with
+Protect UI 7.4. Not tested: the Docker image on real cameras, that the 2 ms
+frame spacing ends the frozen live tile, or a run past 13 hours since the
+timestamp fixes.
 
 ## [1.0.0] - 2026-12-17
 
