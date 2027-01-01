@@ -104,8 +104,10 @@ def test_metadata_announces_the_sample_rate_of_the_source(rate):
     assert struct.unpack(">d", out[at + 1 : at + 9])[0] == rate
 
 
-def test_the_bridge_does_not_let_ffmpeg_correct_timestamp_overflows():
+def test_the_bridge_does_not_let_ffmpeg_correct_timestamp_overflows(monkeypatch):
     # Seen live: one stream's video froze at 2^32 / 90000 - 60 seconds.
+    # The args probe ffmpeg for its timeout option; the CI runner has none.
+    monkeypatch.setattr("unifi.cams.base.subprocess.check_output", lambda _: b"")
     args = make_cam().get_base_ffmpeg_args("video1")
 
     assert "-correct_ts_overflow 0" in args
