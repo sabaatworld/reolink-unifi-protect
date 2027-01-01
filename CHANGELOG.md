@@ -6,6 +6,10 @@ Changed, Deprecated, Removed, Fixed, Security. Empty ones are omitted.
 
 ## [Unreleased]
 
+- _Nothing yet._
+
+## [1.1.0] - 2027-01-01
+
 1.1.0, not 1.0.1: adds Opus live audio, offline detection and motion events;
 nothing you need to change.
 
@@ -46,7 +50,6 @@ Tested with: Reolink Video Doorbell WiFi and E1 Outdoor Pro on a UDM Pro
 Protect UI 7.4. Not tested: the Docker image on real cameras, that the 2 ms
 frame spacing ends the frozen live tile, or a run past 13 hours since the
 timestamp fixes.
-
 ## [1.0.0] - 2026-12-17
 
 Initial `v1.0.0` release of this fork (first tagged release of the
